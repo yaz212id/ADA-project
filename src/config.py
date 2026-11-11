@@ -54,8 +54,14 @@ SAMPLE_END = "2026-10-30"
 # modelling sample start is not fixed here — it is computed in stage 3 as the
 # first Friday on which every feature exists (about late April 2004, because
 # Cushing stocks only begin in 2004) and reported by notebook 03.
-TRAIN_END = "2014-12-31"   # train: start of the modelling sample - 2014
-VALID_END = "2018-12-31"   # validation: 2015-2018, test: 2019 - last week with a target
+TRAIN_END = "2014-12-31"   # train:      modelling sample start - 2014
+VALID_END = "2018-12-31"   # validation: 2015 - 2018
+TEST_END = "2024-12-31"    # test:       2019 - 2024, final: 2025 - last week with a target
+
+# Stage 4 looks at each period once. The gates below keep the test and the final
+# hold-out closed until the validation work is finished and committed.
+RUN_TEST = False
+RUN_FINAL = False
 
 # ---------------------------------------------------------------------------
 # Weeks, volatility and the EIA release rule (stage 2)
@@ -66,6 +72,9 @@ WEEK_FREQ = "W-FRI"
 
 # A full trading week, and the number of weeks used to annualise a variance.
 DAYS_PER_WEEK = 5
+
+# Calendar days in a week, for moving a date by whole weeks.
+DAYS_PER_CALENDAR_WEEK = 7
 WEEKS_PER_YEAR = 52
 
 # Fewest trading days a week must cover for its realised variance to be used.
@@ -135,8 +144,8 @@ REGIME_STABILITY_SEEDS = 5
 # random seed and do not describe anything real.
 REGIME_STABILITY_MIN = 0.90
 
-# The three chronological splits, in order.
-SPLIT_NAMES = ("train", "validation", "test")
+# The four chronological splits, in order.
+SPLIT_NAMES = ("train", "validation", "test", "final")
 
 # ---------------------------------------------------------------------------
 # Known dates, used only to check that the code finds them by itself
@@ -215,13 +224,110 @@ def feature_sets(n_components: int = 0, prefix: str = "") -> dict[str, list[str]
     are. `prefix` selects the price series for the HAR inputs: "" for WTI (the
     main series) and "brent_" for the Brent robustness run.
 
-    * base      past volatility and the expiry flag only;
+    * har       the three HAR inputs alone, which is the HAR benchmark;
+    * base      past volatility and the expiry flag;
     * full      base plus the 12 oil-market features;
     * full_pca  base plus the first `n_components` principal components.
     """
     har = [f"{prefix}{name}_z" for name in ("har_w", "har_m", "har_q")]
     base = har + ["expiry_next_week"]
-    sets = {"base": base, "full": base + [f"{name}_z" for name in OIL_FEATURES]}
+    sets = {"har": har, "base": base,
+            "full": base + [f"{name}_z" for name in OIL_FEATURES]}
     if n_components:
         sets["full_pca"] = base + [f"pc{i}" for i in range(1, n_components + 1)]
     return sets
+
+
+# ---------------------------------------------------------------------------
+# Stage 4: forecasting and evaluation
+# ---------------------------------------------------------------------------
+
+# Models are re-estimated once per calendar year on an expanding window.
+REFIT_EVERY_YEARS = 1
+
+# Lasso (Lecture 4): a log-spaced grid of penalties, wide enough that one end
+# keeps every feature and the other drops them all.
+LASSO_ALPHAS = [10.0 ** power for power in (-4, -3.5, -3, -2.5, -2, -1.5, -1, -0.5, 0)]
+
+# Random forest (Lecture 6: bagged trees). None lets a tree grow until its
+# leaves are pure, so it is the least restricted depth.
+RF_MAX_DEPTH = (3, 5, 8, None)
+RF_MIN_SAMPLES_LEAF = (5, 10, 20)
+RF_MAX_FEATURES = (0.33, 0.5, 1.0)
+RF_N_ESTIMATORS = 500
+
+# LSTM (Lectures 7-8). The grid is deliberately small: with about 550 training
+# sequences a larger network would only memorise them.
+LSTM_LOOK_BACK = (4, 12)
+LSTM_UNITS = (4, 8)
+LSTM_DROPOUT = 0.2
+LSTM_L2 = 1e-4
+LSTM_LEARNING_RATE = 1e-3
+LSTM_BATCH_SIZE = 32
+LSTM_MAX_EPOCHS = 200
+LSTM_PATIENCE = 20
+LSTM_HOLDOUT_SHARE = 0.2      # the latest fifth of the training rows
+LSTM_N_SEEDS = 5
+
+# GARCH(1,1) (Bollerslev, 1986), fitted with the arch package on daily returns.
+# Zero mean because a daily mean return is indistinguishable from zero, and
+# Student-t errors because oil returns have much fatter tails than a normal.
+GARCH_P = 1
+GARCH_Q = 1
+GARCH_MEAN = "Zero"
+GARCH_DIST = "t"
+GARCH_RETURN_SCALE = 100      # arch fits better on percent returns
+GARCH_START = "2000-01-01"    # daily returns used for the GARCH fits
+
+# Newey-West lag truncation for the HAR-X standard errors and the
+# Diebold-Mariano variance: weekly data, so a quarter of overlap.
+NEWEY_WEST_LAGS = 12
+
+# Two models within this relative QLIKE distance count as tied, and the simpler
+# one is selected.
+SELECTION_TOLERANCE = 0.01
+
+# Stage 4 outputs. The forecast files hold price-derived data, so like the other
+# processed files they are regenerated rather than committed.
+GARCH_FORECASTS_PATH = PROCESSED_DIR / "garch_forecasts.csv"
+FORECASTS_LINEAR_PATH = PROCESSED_DIR / "forecasts_linear.csv"
+FORECASTS_RF_PATH = PROCESSED_DIR / "forecasts_rf.csv"
+FORECASTS_LSTM_PATH = PROCESSED_DIR / "forecasts_lstm.csv"
+
+ANALYSIS_PLAN_PATH = RESULTS_DIR / "analysis_plan.md"
+TUNING_VALIDATION_PATH = TABLES_DIR / "tuning_validation.csv"
+GARCH_PARAMS_PATH = TABLES_DIR / "garch_params.csv"
+HARX_INSAMPLE_PATH = TABLES_DIR / "harx_insample.csv"
+LSTM_TRAINING_PATH = TABLES_DIR / "lstm_training.csv"
+ROBUSTNESS_PATH = TABLES_DIR / "robustness.csv"
+LASSO_SELECTION_PATH = TABLES_DIR / "lasso_selection.csv"
+RF_IMPORTANCE_PATH = TABLES_DIR / "rf_importance.csv"
+SELECTED_MODEL_PATH = TABLES_DIR / "selected_model.csv"
+
+
+def period_table_path(name: str, period: str):
+    """Path of a per-period evaluation table, e.g. losses_main_validation.csv."""
+    return TABLES_DIR / f"{name}_{period}.csv"
+
+
+def split_bounds() -> dict[str, tuple[str | None, str | None]]:
+    """The (exclusive lower, inclusive upper) date bound of each split."""
+    return {"train": (None, TRAIN_END),
+            "validation": (TRAIN_END, VALID_END),
+            "test": (VALID_END, TEST_END),
+            "final": (TEST_END, None)}
+
+
+def period_years(period: str, last_week: str) -> list[int]:
+    """The calendar years a forecasting period covers.
+
+    The walk-forward re-estimates once per year, so each period is a list of
+    years rather than a pair of dates. `last_week` is the final week that still
+    has a target, which closes the open-ended final period.
+    """
+    import pandas as pd
+
+    lower, upper = split_bounds()[period]
+    first_year = pd.Timestamp(lower).year + 1 if lower else pd.Timestamp(SAMPLE_START).year
+    last_year = pd.Timestamp(upper if upper else last_week).year
+    return list(range(first_year, last_year + 1))

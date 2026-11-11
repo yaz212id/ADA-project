@@ -19,6 +19,7 @@ statsmodels>=0.14     # Mincer-Zarnowitz regressions in src/evaluation.py
 # Stage 3 (features, PCA, regimes)
 scikit-learn>=1.3     # StandardScaler (L6), PCA (L11), GaussianMixture (L12)
 
-# Add packages for later stages here as you use them, e.g.:
-# arch                (GARCH)
-# torch               (LSTM)
+# Stage 4 (forecasting and evaluation)
+arch>=6.0             # GARCH(1,1) benchmark
+scipy>=1.10           # the normal distribution for the Diebold-Mariano p-value
+tensorflow>=2.16      # the LSTM (Lectures 7-8), via tf.keras

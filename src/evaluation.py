@@ -103,6 +103,65 @@ def to_variance(log_pred, s2: float):
     return np.exp(np.asarray(log_pred, dtype="float64") + s2 / 2)
 
 
+def qlike_losses(rv, h) -> np.ndarray:
+    """The QLIKE loss of each observation, rather than their mean.
+
+    Needed for the week-by-week comparisons: how often one model beats another,
+    and the Diebold-Mariano test, which works on the series of loss differences.
+    """
+    rv_values, h_values = _check_variance_inputs(rv, h)
+    ratio = rv_values / h_values
+    return ratio - np.log(ratio) - 1
+
+
+def newey_west_variance(values, lags: int) -> float:
+    """Long-run variance of a mean, allowing for autocorrelation.
+
+    Weekly loss differences are correlated from one week to the next, so the
+    ordinary variance of the mean would be too small and any test built on it
+    too confident. The Bartlett weights `1 - j/(lags+1)` taper the
+    autocovariances so the estimate stays positive.
+    """
+    values = np.asarray(values, dtype="float64")
+    centred = values - values.mean()
+    n = len(centred)
+    total = float(np.dot(centred, centred) / n)
+    for lag in range(1, min(lags, n - 1) + 1):
+        weight = 1 - lag / (lags + 1)
+        total += 2 * weight * float(np.dot(centred[lag:], centred[:-lag]) / n)
+    return max(total, 0.0)
+
+
+def diebold_mariano(rv, h_model, h_against, lags: int = 12) -> dict:
+    """One-sided Diebold-Mariano test on QLIKE losses: is `h_model` better?
+
+    Tests whether the average loss difference `loss(model) - loss(against)` is
+    below zero, using a Newey-West variance (Diebold & Mariano, 1995). A small
+    p-value says the first model really does have the lower loss rather than
+    being lucky on these particular weeks. Not a course method.
+    """
+    from scipy import stats
+
+    loss_model = qlike_losses(rv, h_model)
+    loss_against = qlike_losses(rv, h_against)
+    if len(loss_model) != len(loss_against):
+        raise ValueError("the two forecasts cover different weeks")
+
+    difference = loss_model - loss_against
+    n = len(difference)
+    variance = newey_west_variance(difference, lags)
+    if variance == 0:
+        return {"n_weeks": n, "mean_loss_difference": float(difference.mean()),
+                "dm_statistic": np.nan, "p_value_one_sided": np.nan}
+
+    statistic = float(difference.mean() / np.sqrt(variance / n))
+    # the alternative is that `model` has the LOWER loss, so a negative
+    # statistic is the evidence for it
+    return {"n_weeks": n, "mean_loss_difference": float(difference.mean()),
+            "dm_statistic": statistic,
+            "p_value_one_sided": float(stats.norm.cdf(statistic))}
+
+
 def qlike(rv, h) -> float:
     """QLIKE loss: mean of `rv/h - ln(rv/h) - 1`. Lower is better. MAIN loss.
 
@@ -112,9 +171,7 @@ def qlike(rv, h) -> float:
     penalises *under*-prediction far more than over-prediction, which is the
     behaviour wanted for a risk measure.
     """
-    rv_values, h_values = _check_variance_inputs(rv, h)
-    ratio = rv_values / h_values
-    return float(np.mean(ratio - np.log(ratio) - 1))
+    return float(np.mean(qlike_losses(rv, h)))
 
 
 def mse(rv, h) -> float:

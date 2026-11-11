@@ -17,11 +17,16 @@ ada-oil-volatility/
 │   ├── data_utils.py           list of EIA series; download, xls→csv conversion, reading
 │   ├── cleaning.py             daily returns, weekly aggregation, EIA release-date alignment
 │   ├── features.py             target, HAR inputs, oil features, PCA, regimes
-│   └── evaluation.py           QLIKE, MSE and Mincer-Zarnowitz for scoring forecasts (stage 4)
+│   ├── models.py               walk-forward scheme, HAR, GARCH, Lasso, forest, LSTM
+│   └── evaluation.py           QLIKE, MSE, Mincer-Zarnowitz and Diebold-Mariano
 ├── notebooks/                  one notebook per stage, run in order
 │   ├── 01_download_data.ipynb  stage 1: obtain the data
 │   ├── 02_clean_data.ipynb     stage 2: clean and build the weekly panel
-│   └── 03_features.ipynb       stage 3: target, features, PCA, regimes
+│   ├── 03_features.ipynb       stage 3: target, features, PCA, regimes
+│   ├── 04a_forecasts_linear_garch.ipynb   stage 4: HAR, HAR-X, GARCH, Lasso
+│   ├── 04b_forecasts_random_forest.ipynb  stage 4: random forest
+│   ├── 04c_forecasts_lstm.ipynb           stage 4: LSTM
+│   └── 05_evaluation.ipynb     stage 5: compare the saved forecasts (reads, never fits)
 ├── data/
 │   ├── raw/
 │   │   ├── xls/                original EIA downloads (not committed)
@@ -39,7 +44,7 @@ ada-oil-volatility/
 └── drafts/                     testing area, NOT in Git and not part of the submission
 ```
 
-Planned stages: `04_models` → `05_backtest` → `06_figures_tables`.
+Planned stages: `06_backtest` → `07_figures_tables`.
 
 ## How to run
 
@@ -68,7 +73,15 @@ Planned stages: `04_models` → `05_backtest` → `06_figures_tables`.
 | 1 | `01_download_data.ipynb` | the 13 CSV files in `data/raw/` and `manifest.csv` | ~17 s (13 `.xls` downloads + ~12 API requests) |
 | 2 | `02_clean_data.ipynb` | `data/processed/daily_returns.csv`, `data/processed/weekly_panel.csv`, `results/tables/data_coverage.csv` | ~5 s |
 | 3 | `03_features.ipynb` | `data/processed/features.csv`, and `scaler_params.csv`, `feature_drift.csv`, `clip_limits.csv`, `pca_loadings.csv` in `results/tables/` | ~9 s |
-| | **total** (`python run_all.py`) | | **~31 s** |
+| 4a | `04a_forecasts_linear_garch.ipynb` | `garch_forecasts.csv`, `forecasts_linear.csv`, `analysis_plan.md`, `garch_params.csv`, `harx_insample.csv`, `tuning_validation.csv` | ~5 s |
+| 4b | `04b_forecasts_random_forest.ipynb` | `forecasts_rf.csv` (576 forest fits while tuning) | ~6 min |
+| 4c | `04c_forecasts_lstm.ipynb` | `forecasts_lstm.csv`, `lstm_training.csv` (200 network fits) | ~19 min |
+| 5 | `05_evaluation.ipynb` | the per-period loss, Mincer–Zarnowitz, Diebold–Mariano and by-regime tables | ~2 s |
+| | **total** | | **~26 min**, almost all of it stages 4b and 4c |
+
+Stages 1 to 3 together take about 31 seconds; the time is dominated by the hyperparameter
+search in stage 4. Stage 4 runs once per period, gated by `RUN_TEST` and `RUN_FINAL` in
+`src/config.py`, so a validation-only run is what the figures above measure.
 
 Measured on a 2024 MacBook (Apple silicon, Python 3.13). Stage 1 is almost entirely waiting on the EIA servers, so it varies with the connection; a first run that has to download every `.xls` file takes longer than a re-run, which skips files already present.
 

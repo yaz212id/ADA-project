@@ -34,9 +34,14 @@ STAGES: list[str] = [
     "01_download_data.ipynb",
     "02_clean_data.ipynb",
     "03_features.ipynb",
-    # "04_models.ipynb",
-    # "05_backtest.ipynb",
-    # "06_figures_tables.ipynb",
+    # the stage 4 and 5 notebooks are still drafts; they are uncommented when
+    # they move from drafts/ into notebooks/
+    # "04a_forecasts_linear_garch.ipynb",
+    # "04b_forecasts_random_forest.ipynb",
+    # "04c_forecasts_lstm.ipynb",
+    # "05_evaluation.ipynb",
+    # "06_backtest.ipynb",
+    # "07_figures_tables.ipynb",
 ]
 
 DEFAULT_TIMEOUT = 900  # seconds allowed for a single cell

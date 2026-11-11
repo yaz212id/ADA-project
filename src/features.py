@@ -32,7 +32,8 @@ import pandas as pd
 
 from . import cleaning as cl
 from .config import (CHANGE_HORIZON_WEEKS, CLIP_PERCENTILES,
-                     CONTINUOUS_FEATURES, DRIFT_FLAG_PCT,
+                     CONTINUOUS_FEATURES, DAYS_PER_CALENDAR_WEEK,
+                     DRIFT_FLAG_PCT, EIA_RELEASE_LAG_DAYS,
                      EXPIRY_BUSINESS_DAYS_BEFORE,
                      EXPIRY_BUSINESS_DAYS_BEFORE_IF_HOLIDAY,
                      EXPIRY_REFERENCE_DAY, HAR_WINDOWS,
@@ -43,7 +44,7 @@ from .config import (CHANGE_HORIZON_WEEKS, CLIP_PERCENTILES,
                      REGIME_N_INIT, REGIME_STABILITY_MIN, REGIME_STABILITY_SEEDS,
                      SEASONAL_MIN_VALUES,
                      SEASONAL_WEEK_WINDOW, SEASONAL_YEARS, SPLIT_NAMES,
-                     TRAIN_END, VALID_END, YEAR_HORIZON_WEEKS)
+                     TEST_END, TRAIN_END, VALID_END, YEAR_HORIZON_WEEKS)
 from .data_utils import read_series
 
 # Every modelling constant lives in config.py; nothing is set here.
@@ -350,16 +351,20 @@ def build_har_inputs(panel: pd.DataFrame, names: list[str] | None = None) -> pd.
 
 def assign_splits(week_index: pd.DatetimeIndex,
                   train_end: str = TRAIN_END,
-                  valid_end: str = VALID_END) -> pd.Series:
-    """Label each week train / validation / test, by the date of week t.
+                  valid_end: str = VALID_END,
+                  test_end: str = TEST_END) -> pd.Series:
+    """Label each week train / validation / test / final, by the date of week t.
 
     The split is chronological and never random: a model is only ever trained on
-    weeks that came before the weeks it is tested on.
+    weeks that came before the weeks it is tested on. The final period is the
+    hold-out that stage 4 looks at once, after the test period is settled.
     """
-    labels = pd.Series("test", index=week_index, name="split", dtype="object")
+    labels = pd.Series("final", index=week_index, name="split", dtype="object")
     labels[week_index <= pd.Timestamp(train_end)] = "train"
     labels[(week_index > pd.Timestamp(train_end))
            & (week_index <= pd.Timestamp(valid_end))] = "validation"
+    labels[(week_index > pd.Timestamp(valid_end))
+           & (week_index <= pd.Timestamp(test_end))] = "test"
     return labels
 
 
@@ -502,7 +507,8 @@ def clipped_counts_by_split(scaled: pd.DataFrame, limits: pd.DataFrame,
 # ---------------------------------------------------------------------------
 
 def fit_pca(clipped: pd.DataFrame, train_mask: pd.Series,
-            target: float = PCA_VARIANCE_TARGET):
+            target: float = PCA_VARIANCE_TARGET,
+            oil_features: list[str] | None = None):
     """Lecture 11: fit PCA on the TRAINING rows of the 12 oil-market features.
 
     Uses `sklearn.decomposition.PCA`. The loadings are `components_`, the
@@ -520,7 +526,8 @@ def fit_pca(clipped: pd.DataFrame, train_mask: pd.Series,
     """
     from sklearn.decomposition import PCA
 
-    columns = [f"{name}_z" for name in OIL_FEATURES]
+    oil_features = OIL_FEATURES if oil_features is None else oil_features
+    columns = [f"{name}_z" for name in oil_features]
     model = PCA(random_state=RANDOM_STATE).fit(clipped.loc[train_mask, columns])
     cumulative = np.cumsum(model.explained_variance_ratio_)
     n_target = int(np.searchsorted(cumulative, target) + 1)
@@ -751,8 +758,16 @@ def read_panel(path=None) -> pd.DataFrame:
 
 
 def build_features(extra_lag_weeks: int = 0, panel: pd.DataFrame | None = None,
-                   n_regimes: int | None = None) -> dict:
+                   n_regimes: int | None = None, sample_start: str | None = None,
+                   exclude_features: list[str] | None = None) -> dict:
     """Build the whole stage 3 table, and everything fitted along the way.
+
+    `sample_start` starts the sample later than the data would allow, and
+    `exclude_features` leaves oil features out. Both are for the stage 4
+    robustness checks: a variant with a different sample or a shorter feature
+    list refits the scaler, the clipping limits, the PCA and the mixture on *its
+    own* training rows, because reusing the main run's would mix two samples.
+    The function only returns the table; it never writes features.csv.
 
     `n_regimes` overrides the number of regimes. Left as None, the BIC rule of
     `regime_bic_table` decides. The override exists because the BIC rule and the
@@ -772,7 +787,11 @@ def build_features(extra_lag_weeks: int = 0, panel: pd.DataFrame | None = None,
     tables the notebook prints.
     """
     panel = read_panel() if panel is None else panel
-    lag_days = 6 + 7 * extra_lag_weeks
+    lag_days = EIA_RELEASE_LAG_DAYS + DAYS_PER_CALENDAR_WEEK * extra_lag_weeks
+
+    excluded = set(exclude_features or ())
+    oil_features = [name for name in OIL_FEATURES if name not in excluded]
+    continuous = [name for name in CONTINUOUS_FEATURES if name not in excluded]
 
     # --- the parts that come from the stage 2 panel
     targets = build_targets(panel)
@@ -797,11 +816,13 @@ def build_features(extra_lag_weeks: int = 0, panel: pd.DataFrame | None = None,
     # start of the WTI test period with it. Brent columns stay in the file with
     # NaN where they are unavailable, and the Brent run drops its own rows.
     required = (["y", "y_var", "har_w", "har_m", "har_q"]
-                + OIL_FEATURES + ["expiry_next_week", "wti_ret_w"])
+                + oil_features + ["expiry_next_week", "wti_ret_w"])
     complete = frame[required].notna().all(axis=1)
     if not complete.any():
         raise RuntimeError("no week has a complete set of features")
-    sample_start = frame.index[complete][0]
+    # the data decide the earliest usable week; a requested start can only be later
+    earliest = frame.index[complete][0]
+    sample_start = max(earliest, pd.Timestamp(sample_start)) if sample_start else earliest
 
     in_window = frame.index >= sample_start
     has_target = frame["y"].notna()
@@ -815,17 +836,18 @@ def build_features(extra_lag_weeks: int = 0, panel: pd.DataFrame | None = None,
 
     # --- scaling, drift, clipping: fitted on training rows only
     # Lecture 6: standardise with StandardScaler, fitted on training rows only
-    standard_scaler, scaler = fit_standard_scaler(frame, train_mask)
+    standard_scaler, scaler = fit_standard_scaler(frame, train_mask, columns=continuous)
     scaled = pd.DataFrame(
-        standard_scaler.transform(frame[CONTINUOUS_FEATURES]), index=frame.index,
-        columns=[f"{name}_z" for name in CONTINUOUS_FEATURES])
+        standard_scaler.transform(frame[continuous]), index=frame.index,
+        columns=[f"{name}_z" for name in continuous])
     limits = fit_clip_limits(scaled, train_mask)
     drift = drift_report(scaled, splits, limits)
     clipped, clip_counts = apply_clipping(scaled, limits)
     clip_by_split = clipped_counts_by_split(scaled, limits, splits)
 
     # --- PCA on the oil features only
-    pca_model, n_components, n_90, pca_columns = fit_pca(clipped, train_mask)
+    pca_model, n_components, n_90, pca_columns = fit_pca(
+        clipped, train_mask, oil_features=oil_features)
     scores = pca_scores(pca_model, clipped, pca_columns, n_components)
     loadings = pca_loadings(pca_model, pca_columns, n_components)
 
@@ -868,4 +890,6 @@ def build_features(extra_lag_weeks: int = 0, panel: pd.DataFrame | None = None,
         "regime_stability": stability,
         "extra_lag_weeks": extra_lag_weeks,
         "lag_days": lag_days,
+        "oil_features": oil_features,
+        "excluded_features": sorted(excluded),
     }
