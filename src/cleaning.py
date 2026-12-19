@@ -1,32 +1,42 @@
-"""Stage 2: clean the data and build the weekly panel.
+"""Daily returns, weekly realised variance and EIA release-date alignment.
 
-The panel has one row per week ending Friday. Every value in a row is known at
-the close of that Friday, so the later stages cannot accidentally use the
-future:
+Used by `notebooks/02_prepare_data.ipynb` (cleaning part); `features.py`
+reuses `align_eia_to_weeks`.
 
-* price variables are computed from the daily prices of that same week;
-* EIA variables are the latest ones *published* on or before that Friday.
+Each row of the weekly panel holds only what was known at the close of that
+Friday: price variables from that week's daily prices, EIA variables from the
+latest report *published* by that Friday. An EIA week ending Friday is
+released the following Wednesday (Thursday after a US holiday); assuming the
+Thursday means week t sees the EIA week ending t-7 at the latest.
 
-An EIA weekly value refers to the week ending Friday but is only released the
-following Wednesday (Thursday after a US federal holiday). We use a
-conservative release date of week-ending + 6 days (the Thursday), so the panel
-week t can only ever see the EIA week ending t - 7 days or earlier.
+Two details are handled explicitly:
 
-Two details of the daily prices are handled explicitly:
+* WTI settled at -36.98 USD on 2020-04-20, where ln(P) does not exist. That
+  day is skipped and **one** return is bridged from the last positive price
+  to the next, counted as covering two trading days.
+* A sum of squared returns over fewer days is mechanically smaller, so
+  `rv_adj = rv * 5 / n_days` puts every week on a five-day scale.
 
-* WTI settled at -36.98 USD on 2020-04-20, so ln(P) does not exist. Instead of
-  losing two returns, the non-positive price is skipped and ONE return is
-  measured from the last positive price to the next positive price. That return
-  covers two trading days, which is recorded in `days_covered`.
-* a week does not always contain five trading days (holidays, and the few days
-  still missing from the price series). Because realised variance is a SUM of
-  squared returns, a four-day week is mechanically smaller than a five-day week.
-  `rv_adj = rv * 5 / n_days` puts every week on the same five-day scale, and is
-  the quantity the models predict.
+Order in which the pipeline uses the functions:
+
+1. `daily_log_returns`, `build_daily_returns`, `bridged_returns`;
+2. `weekly_price_vars`, `build_weekly_price_panel`;
+3. `build_eia_table`, `add_release_dates`, `align_eia_to_weeks`;
+4. `build_weekly_panel`, then the checks `check_panel`, `lookahead_violations`,
+   `coverage_table`, `return_diagnostics`, `fss_comparison` and the reports
+   on missing EIA weeks and extreme weeks.
+
+Realised variance is a measure from the volatility literature (Andersen et
+al., 2003), not a course method.
+
+References
+----------
+Andersen, Bollerslev, Diebold & Labys (2003), Econometrica 71(2), 579-625.
+French, Schwert & Stambaugh (1987), Journal of Financial Economics 19(1), 3-29.
 
 Written with the help of Claude (Anthropic), which was asked to produce the
-cleaning, weekly aggregation and release-date alignment code for this project
-(declared in the paper appendix).
+cleaning, the weekly aggregation, the bridged negative-price return and the
+EIA release-date alignment for this project (declared in the paper appendix).
 """
 from __future__ import annotations
 
@@ -61,21 +71,21 @@ PRICE_VARS = ["rv", "rv_adj", "n_days", "log_rv", "rvol_ann", "ret_w", "rv_fss"]
 def daily_log_returns(prices: pd.Series) -> pd.DataFrame:
     """Daily log returns, bridging over any price that is not positive.
 
-    Returns a frame indexed by date with two columns:
+    The non-positive observation is skipped and a single return runs from the
+    last positive price to the next one, dated on the later day and marked as
+    covering two trading days. Nothing is filled or interpolated: it is the true
+    price change over those days.
 
-    * `ret`           ln(P_t / P_last_positive), where P_t is a positive price;
-    * `days_covered`  how many trading days that return spans (normally 1).
+    Parameters
+    ----------
+    prices : pandas.Series
+        Daily prices, USD per barrel.
 
-    The logarithm of a non-positive price does not exist. Rather than drop the
-    return into it and the return out of it, the non-positive observation is
-    skipped and a single return is measured from the last positive price to the
-    next positive price. It is dated on the next positive price and marked as
-    covering 2 trading days.
-
-    For WTI this bridges 2020-04-17 (18.31) to 2020-04-21 (8.91) across the
-    negative settlement of 2020-04-20. Nothing is filled or interpolated: the
-    bridged return is the true price change over those two days, and the fact
-    that it took two days instead of one is kept in `days_covered`.
+    Returns
+    -------
+    pandas.DataFrame
+        `ret` (daily log return) and `days_covered` (trading days spanned,
+        normally 1), indexed by date.
     """
     prices = prices.sort_index()
     positive = prices[prices > 0]
@@ -92,9 +102,16 @@ def daily_log_returns(prices: pd.Series) -> pd.DataFrame:
 def bridged_returns(name: str = "wti") -> pd.DataFrame:
     """The returns that span more than one trading day, with the prices used.
 
-    Normally empty. For WTI it holds the single return that bridges the
-    negative price of 2020-04-20, so the notebook can show exactly which prices
-    were used and the paper can quote them.
+    Parameters
+    ----------
+    name : str
+        Price series.
+
+    Returns
+    -------
+    pandas.DataFrame
+        One row per bridged return: `ret`, `days_covered`, `from_date`,
+        `from_price`, `price`, `skipped_dates`, `skipped_prices`. Empty for Brent.
     """
     prices = read_series(name).sort_index()
     frame = daily_log_returns(prices)
@@ -119,11 +136,21 @@ def bridged_returns(name: str = "wti") -> pd.DataFrame:
 
 
 def build_daily_returns(names: list[str] = PRICE_NAMES) -> pd.DataFrame:
-    """Daily returns of every price series, as `<name>_ret` and `<name>_days`.
+    """Daily returns of every price series, side by side.
 
-    Each series keeps its own trading days: the returns are computed before the
-    series are put side by side, so a day missing from one price series does not
-    affect the other.
+    Each series is differenced on its own trading days before joining, so a day
+    missing from one series does not affect the other.
+
+    Parameters
+    ----------
+    names : list of str
+        Price series; default WTI and Brent.
+
+    Returns
+    -------
+    pandas.DataFrame
+        `<name>_ret` (daily log return) and `<name>_days` (trading days covered),
+        indexed by date.
     """
     columns = {}
     for name in names:
@@ -134,7 +161,18 @@ def build_daily_returns(names: list[str] = PRICE_NAMES) -> pd.DataFrame:
 
 
 def non_positive_prices(name: str) -> pd.Series:
-    """The prices that are zero or negative (WTI: one, on 2020-04-20)."""
+    """The prices that are zero or negative.
+
+    Parameters
+    ----------
+    name : str
+        Price series.
+
+    Returns
+    -------
+    pandas.Series
+        Those prices, USD per barrel, indexed by date.
+    """
     prices = read_series(name)
     return prices[prices <= 0]
 
@@ -146,14 +184,19 @@ def non_positive_prices(name: str) -> pd.Series:
 def _fss_sum(week_returns: pd.Series) -> float:
     """French-Schwert-Stambaugh variance of one week, before rescaling.
 
-    `sum(r^2) + 2 * sum(r_t * r_{t-1})`. The second term adds the sample
-    autocovariance of consecutive returns, which corrects the realised variance
-    when daily returns are autocorrelated (French, Schwert & Stambaugh, 1987).
-    Only pairs of returns that both fall inside the week are used, so no
-    information crosses a week boundary.
+    `sum(r^2) + 2 * sum(r_t * r_{t-1})`: the second term corrects for
+    autocorrelation (French, Schwert & Stambaugh, 1987). Only pairs inside the
+    week are used; the result can be zero or negative.
 
-    The correction can make the result zero or negative when returns are
-    strongly negatively autocorrelated; the caller drops those weeks.
+    Parameters
+    ----------
+    week_returns : pandas.Series
+        The week's daily log returns.
+
+    Returns
+    -------
+    float
+        The corrected weekly variance, or NaN if there is no return.
     """
     values = week_returns.dropna().to_numpy()
     if values.size == 0:
@@ -165,36 +208,39 @@ def _fss_sum(week_returns: pd.Series) -> float:
 
 def weekly_price_vars(prices: pd.Series, returns: pd.DataFrame,
                       min_days: int = MIN_DAYS_PER_WEEK) -> pd.DataFrame:
-    """Weekly realised volatility and weekly return for one price series.
+    """Weekly realised variance and weekly return for one price series.
 
-    Weeks end on Friday ("W-FRI"), so a week runs from Saturday to Friday and
-    is labelled with its Friday, exactly like an EIA week. Columns:
+    Weeks end on Friday. `rv` is the sum of squared daily log returns (Andersen
+    et al., 2003); `n_days` the trading days covered (a bridged return counts for
+    the days it spans); `rv_adj = rv * 5 / n_days`; `log_rv = ln(rv_adj)`, the
+    quantity models predict; `rvol_ann = 100 * sqrt(52 * rv_adj)`; `ret_w` the
+    weekly log return; `rv_fss` the FSS robustness proxy.
 
-    * `rv`       realised variance: the sum of the squared daily log returns;
-    * `n_days`   trading days covered by those returns (a bridged return counts
-                 for the days it spans, so a normal full week gives 5);
-    * `rv_adj`   `rv * 5 / n_days`: the variance put on a five-day scale, so
-                 that a holiday week is comparable with a full week;
-    * `log_rv`   `ln(rv_adj)`, the quantity the models predict (realised
-                 variance is strongly right-skewed, its log is close to normal);
-    * `rvol_ann` `100 * sqrt(52 * rv_adj)`, annualised volatility in percent,
-                 used for figures and tables only;
-    * `ret_w`    weekly log return: last price of the week against the last
-                 price of the previous week;
-    * `rv_fss`   robustness proxy: the same variance with the French-Schwert-
-                 Stambaugh autocovariance correction, also on a five-day scale.
+    Parameters
+    ----------
+    prices : pandas.Series
+        Daily prices.
+    returns : pandas.DataFrame
+        `ret` and `days_covered` from `daily_log_returns`.
+    min_days : int
+        Fewest trading days for a usable week.
 
-    `rv`, `rv_adj`, `log_rv` and `rvol_ann` are set to NaN when fewer than
-    `min_days` trading days are covered, or when `rv` is exactly 0 (the log
-    would be undefined). `n_days` is always kept, so the reason stays visible.
+    Returns
+    -------
+    pandas.DataFrame
+        Indexed by week-ending Friday: `rv`, `rv_adj`, `rv_fss` (weekly variance),
+        `n_days`, `log_rv` (log scale), `rvol_ann` (annualised %), `ret_w`. The
+        variance columns are NaN when `n_days < min_days` or `rv` is zero.
     """
     weekly = returns.resample(WEEK_FREQ)
     # min_count=1 keeps a week with no valid return as NaN instead of 0.0
     rv = weekly["ret"].apply(lambda r: (r ** 2).sum(min_count=1))
     n_days = weekly["days_covered"].sum(min_count=1).fillna(0)
 
+    # too few days is too noisy, and rv = 0 has no log: both become missing
     usable = (n_days >= min_days) & (rv > 0)
     rv = rv.where(usable)
+    # five-day scale; the bridged April 2020 return counts as the two days it covers
     rv_adj = rv * DAYS_PER_WEEK / n_days.where(n_days > 0)
     log_rv = np.log(rv_adj)
     rvol_ann = 100 * np.sqrt(WEEKS_PER_YEAR * rv_adj)
@@ -218,7 +264,20 @@ def weekly_price_vars(prices: pd.Series, returns: pd.DataFrame,
 
 
 def thin_weeks(weekly: pd.DataFrame, min_days: int = MIN_DAYS_PER_WEEK) -> pd.DataFrame:
-    """The weeks whose realised variance was dropped for covering too few days."""
+    """The weeks whose variance was dropped for covering too few days.
+
+    Parameters
+    ----------
+    weekly : pandas.DataFrame
+        Output of `weekly_price_vars`.
+    min_days : int
+        Fewest trading days for a usable week.
+
+    Returns
+    -------
+    pandas.DataFrame
+        `n_days` and `ret_w` of those weeks.
+    """
     thin = weekly["n_days"] < min_days
     return weekly.loc[thin, ["n_days", "ret_w"]]
 
@@ -228,9 +287,19 @@ def build_weekly_price_panel(returns: pd.DataFrame,
                              min_days: int = MIN_DAYS_PER_WEEK) -> pd.DataFrame:
     """The weekly price variables of every price series, as `<name>_<variable>`.
 
-    Takes the daily returns computed by `build_daily_returns` so that the
-    returns used in the panel are exactly the ones saved to
-    `data/processed/daily_returns.csv`.
+    Parameters
+    ----------
+    returns : pandas.DataFrame
+        Output of `build_daily_returns`, so the panel uses exactly the saved returns.
+    names : list of str
+        Price series.
+    min_days : int
+        Fewest trading days for a usable week.
+
+    Returns
+    -------
+    pandas.DataFrame
+        Weekly price variables for every series, indexed by week-ending Friday.
     """
     frames = []
     for name in names:
@@ -246,33 +315,62 @@ def build_weekly_price_panel(returns: pd.DataFrame,
 # ---------------------------------------------------------------------------
 
 def build_eia_table(names: list[str] = EIA_NAMES) -> pd.DataFrame:
-    """The 11 EIA weekly series side by side, one row per EIA week.
+    """The EIA weekly series side by side, one row per EIA week.
 
-    The original units and names are kept: stage 2 only aligns the data in
-    time. A series that does not cover a week is NaN there, which is why
-    `cushing_stocks` is empty before 2004.
+    Parameters
+    ----------
+    names : list of str
+        Weekly series; default all 11.
+
+    Returns
+    -------
+    pandas.DataFrame
+        Index `eia_week` (week-ending Friday); original EIA units; NaN where a
+        series does not cover a week (Cushing before 2004).
     """
     table = pd.concat({name: read_series(name) for name in names}, axis=1)
     return table[names].sort_index().rename_axis("eia_week")
 
 
 def non_friday_dates(table: pd.DataFrame) -> pd.DatetimeIndex:
-    """The EIA week-ending dates that are not a Friday (expected: none)."""
+    """EIA week-ending dates that are not a Friday (expected: none).
+
+    Parameters
+    ----------
+    table : pandas.DataFrame
+        EIA table indexed by `eia_week`.
+
+    Returns
+    -------
+    pandas.DatetimeIndex
+        The offending dates.
+    """
     index = pd.DatetimeIndex(table.index)
     return index[index.dayofweek != 4]  # Monday = 0, so Friday = 4
 
 
 def add_release_dates(table: pd.DataFrame,
                       lag_days: int = EIA_RELEASE_LAG_DAYS) -> pd.DataFrame:
-    """Add the date on which each EIA week became public.
+    """Add the date each EIA week became public.
 
-    A week ending Friday is published the following Wednesday at 10:30 ET, or
-    the Thursday when a US federal holiday falls in between. We always use the
-    Thursday (week-ending + 6 days) instead of looking up the holiday calendar:
-    it is one day late at worst, never too early, so the panel can never use a
-    number before it existed.
+    EIA publishes on the Wednesday after the week, or the Thursday after a
+    holiday. Always assuming the Thursday is one day late at worst and never too
+    early, so no week can use a number before it existed.
+
+    Parameters
+    ----------
+    table : pandas.DataFrame
+        EIA table indexed by `eia_week`.
+    lag_days : int
+        Days from week end to release.
+
+    Returns
+    -------
+    pandas.DataFrame
+        The table with `eia_week` as a column and a `release_date` column.
     """
     out = table.reset_index()
+    # Thursday after the week: never earlier than EIA's real release (Wed, or Thu after a holiday)
     out["release_date"] = out["eia_week"] + pd.Timedelta(days=lag_days)
     return out
 
@@ -282,12 +380,22 @@ def align_eia_to_weeks(week_index: pd.DatetimeIndex,
                        lag_days: int = EIA_RELEASE_LAG_DAYS) -> pd.DataFrame:
     """Attach to each panel week the latest EIA data published by that Friday.
 
-    For a panel week ending on Friday t, `pd.merge_asof(direction="backward")`
-    picks the last EIA row whose `release_date` is on or before t. Because the
-    release date is the week-ending date plus 6 days, that row is normally the
-    EIA week ending t - 7 days: the week before the panel week, published on the
-    Wednesday inside the panel week. The `eia_week` column records which EIA
-    week each row actually used.
+    `pandas.merge_asof(direction="backward")` takes the last EIA row whose
+    release date is on or before Friday t: normally the EIA week ending t-7.
+
+    Parameters
+    ----------
+    week_index : pandas.DatetimeIndex
+        Panel weeks.
+    table : pandas.DataFrame
+        EIA values indexed by `eia_week`.
+    lag_days : int
+        Release lag in days.
+
+    Returns
+    -------
+    pandas.DataFrame
+        Indexed by panel week: `eia_week` (the EIA week used) and the EIA columns.
     """
     panel_weeks = pd.DataFrame({"date": pd.DatetimeIndex(week_index)})
     releases = add_release_dates(table, lag_days=lag_days).sort_values("release_date")
@@ -295,6 +403,7 @@ def align_eia_to_weeks(week_index: pd.DatetimeIndex,
     merged = pd.merge_asof(
         panel_weeks, releases,
         left_on="date", right_on="release_date",
+        # backward: the last release on or before Friday t, never a later one
         direction="backward",
     )
     return merged.set_index("date").drop(columns="release_date").rename_axis("date")
@@ -302,11 +411,19 @@ def align_eia_to_weeks(week_index: pd.DatetimeIndex,
 
 def lookahead_violations(panel: pd.DataFrame,
                          min_lag_days: int = MIN_EIA_LAG_DAYS) -> pd.DataFrame:
-    """Rows where the EIA week used is too recent (expected: none).
+    """Rows whose EIA week is too recent (expected: none).
 
-    Each row must use an EIA week ending at least `min_lag_days` before the
-    panel week, otherwise the panel would contain data published after that
-    Friday.
+    Parameters
+    ----------
+    panel : pandas.DataFrame
+        Panel with an `eia_week` column.
+    min_lag_days : int
+        Shortest allowed gap between week t and its EIA week.
+
+    Returns
+    -------
+    pandas.DataFrame
+        `eia_week` and `gap_days` of every violating row.
     """
     used = panel["eia_week"]
     gap = pd.Series(panel.index, index=panel.index) - used
@@ -319,16 +436,38 @@ def lookahead_violations(panel: pd.DataFrame,
 # ---------------------------------------------------------------------------
 
 def week_index(start: str = SAMPLE_START, end: str = SAMPLE_END) -> pd.DatetimeIndex:
-    """Every week-ending Friday of the sample period, from config.py."""
+    """Every week-ending Friday of the sample period.
+
+    Parameters
+    ----------
+    start, end : str
+        First and last date; default `SAMPLE_START` and `SAMPLE_END`.
+
+    Returns
+    -------
+    pandas.DatetimeIndex
+        The Fridays between them.
+    """
     return pd.date_range(start=start, end=end, freq=WEEK_FREQ)
 
 
 def negative_price_weeks(week_index: pd.DatetimeIndex, name: str = "wti") -> pd.Series:
     """1 for a week whose daily prices include a non-positive value, else 0.
 
-    A flag for robustness checks only — it marks the week ending 2020-04-24,
-    whose variance is built across the negative WTI settlement. It must never be
-    used as a model input: it is known only after the week it describes.
+    For robustness checks only: it is known only after the week it describes,
+    so it is never a model input.
+
+    Parameters
+    ----------
+    week_index : pandas.DatetimeIndex
+        Week-ending Fridays.
+    name : str
+        Price series.
+
+    Returns
+    -------
+    pandas.Series
+        0/1 flag named `<name>_negative_price_week`.
     """
     prices = read_series(name)
     weeks = prices[prices <= 0].index.to_series().resample(WEEK_FREQ).count()
@@ -339,13 +478,25 @@ def negative_price_weeks(week_index: pd.DatetimeIndex, name: str = "wti") -> pd.
 def build_weekly_panel(start: str = SAMPLE_START, end: str = SAMPLE_END,
                        min_days: int = MIN_DAYS_PER_WEEK,
                        lag_days: int = EIA_RELEASE_LAG_DAYS) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Build the whole stage 2 output: the daily returns and the weekly panel.
+    """The whole cleaning output: daily returns and the weekly panel.
 
-    The columns are, in order: the six price variables of WTI, the same six for
-    Brent, the negative-price flag, `eia_week`, and the 11 EIA series in their
-    original units. No row and no column is dropped, so weeks without usable
-    data stay in the table as NaN and the gaps remain visible in the coverage
-    table.
+    Parameters
+    ----------
+    start, end : str
+        Sample period.
+    min_days : int
+        Fewest trading days for a usable week.
+    lag_days : int
+        Days from the end of an EIA week to its release.
+
+    Returns
+    -------
+    returns : pandas.DataFrame
+        Daily returns and days covered.
+    panel : pandas.DataFrame
+        One row per week ending Friday: price variables for WTI and Brent, the
+        negative-price flag, `eia_week` and the 11 EIA series in original units.
+        No row or column is dropped.
     """
     returns = build_daily_returns()
     weeks = week_index(start, end)
@@ -365,7 +516,19 @@ def build_weekly_panel(start: str = SAMPLE_START, end: str = SAMPLE_END,
 # ---------------------------------------------------------------------------
 
 def coverage_table(panel: pd.DataFrame) -> pd.DataFrame:
-    """First and last non-missing week, and the counts, for every column."""
+    """First and last non-missing week, and the counts, for every column.
+
+    Parameters
+    ----------
+    panel : pandas.DataFrame
+        The weekly panel.
+
+    Returns
+    -------
+    pandas.DataFrame
+        `column`, `first_week`, `last_week`, `n_obs`, `n_missing`, `pct_missing`
+        (percent).
+    """
     rows = []
     for column in panel.columns:
         values = panel[column]
@@ -385,11 +548,19 @@ def price_completeness(panel: pd.DataFrame, names: list[str] = PRICE_NAMES,
                        min_days: int = MIN_DAYS_PER_WEEK) -> pd.DataFrame:
     """How many trading days each week covers, year by year.
 
-    `n_days` is the number of trading days behind each weekly realised
-    variance; a full week has 5, and a week with a US holiday has 4. Since the
-    prices now come from the EIA API, weeks below 5 should be holiday weeks
-    only. `rv_dropped` counts the weeks whose variance was removed by the
-    `n_days < min_days` rule.
+    Parameters
+    ----------
+    panel : pandas.DataFrame
+        The weekly panel.
+    names : list of str
+        Price series.
+    min_days : int
+        Fewest trading days for a usable week.
+
+    Returns
+    -------
+    pandas.DataFrame
+        Per year and series: `mean_n_days`, `weeks_below_5`, `rv_dropped`.
     """
     rows = []
     years = panel.index.year
@@ -406,10 +577,20 @@ def price_completeness(panel: pd.DataFrame, names: list[str] = PRICE_NAMES,
 
 
 def check_panel(panel: pd.DataFrame, min_lag_days: int = MIN_EIA_LAG_DAYS) -> None:
-    """Raise if the panel breaks a rule the later stages rely on.
+    """Raise if the panel breaks a rule later stages rely on.
 
-    Checks that the weekly index is unique, sorted and made only of Fridays,
-    and that no row uses EIA data published after its own Friday.
+    Parameters
+    ----------
+    panel : pandas.DataFrame
+        The weekly panel.
+    min_lag_days : int
+        Shortest allowed gap between week t and the EIA week it uses.
+
+    Raises
+    ------
+    AssertionError
+        If the weekly index is not unique, not sorted or not all Fridays, or a
+        row uses EIA data published after its own Friday.
     """
     index = pd.DatetimeIndex(panel.index)
     if not index.is_unique:
@@ -435,10 +616,24 @@ def check_panel(panel: pd.DataFrame, min_lag_days: int = MIN_EIA_LAG_DAYS) -> No
 # The chronological sub-periods of the project, from config.py.
 def _period_label(name: str, first_year_from: str, end: str,
                   starts_after_boundary: bool = False) -> str:
-    """A label like "train 2000-2014", built from the dates in config.py.
+    """A label like "train 2000-2014" built from the dates in `config.py`.
 
-    A period that begins at the previous period's end date is labelled with the
-    year that follows it, so the tune period reads 2015-2018 and not 2014-2018.
+    Parameters
+    ----------
+    name : str
+        Period name.
+    first_year_from : str
+        Date the period starts from.
+    end : str
+        Last date of the period.
+    starts_after_boundary : bool
+        True when `first_year_from` is the previous period's last day, so the
+        label starts with the next year (the tune period reads 2015-2018).
+
+    Returns
+    -------
+    str
+        The label.
     """
     first = pd.Timestamp(first_year_from)
     if starts_after_boundary:
@@ -457,21 +652,26 @@ SUB_PERIODS: dict[str, tuple[str, str]] = {
 
 def return_diagnostics(returns: pd.DataFrame, names: list[str] = PRICE_NAMES,
                        periods: dict[str, tuple[str, str]] | None = None) -> pd.DataFrame:
-    """Check the two assumptions behind using realised variance as a proxy.
+    """Check the two assumptions behind realised variance as a proxy.
 
-    Realised variance `sum(r^2)` estimates the variance of the daily returns
-    only if (i) their mean is negligible compared with their standard
-    deviation, so that not subtracting the mean costs nothing, and (ii) the
-    returns are close to serially uncorrelated, so that the squared terms alone
-    capture the variation (Andersen et al., 2003). When (ii) fails, the
-    French-Schwert-Stambaugh correction in `rv_fss` is the remedy.
+    (i) The mean daily return is negligible next to its standard deviation;
+    (ii) daily returns are close to serially uncorrelated (else the FSS
+    correction is needed).
 
-    One row per series and sub-period, with:
+    Parameters
+    ----------
+    returns : pandas.DataFrame
+        Daily returns.
+    names : list of str
+        Price series.
+    periods : dict, optional
+        Label -> (start, end); default `SUB_PERIODS`.
 
-    * `mean`, `std` and `mean_over_std` for assumption (i);
-    * `acf1`, the lag-1 autocorrelation, and `band_95` = 1.96/sqrt(n), the
-      width of the band inside which `acf1` is indistinguishable from zero,
-      for assumption (ii).
+    Returns
+    -------
+    pandas.DataFrame
+        Per series and period: `n`, `mean`, `std`, `mean_over_std`, `acf1`,
+        `band_95` (1.96/sqrt(n)), `acf1_outside_band`.
     """
     periods = SUB_PERIODS if periods is None else periods
     rows = []
@@ -495,10 +695,19 @@ def return_diagnostics(returns: pd.DataFrame, names: list[str] = PRICE_NAMES,
 
 def proxy_assumption_summary(diagnostics: pd.DataFrame,
                              negligible_ratio: float = NEGLIGIBLE_MEAN_RATIO) -> str:
-    """A one-paragraph verdict on the diagnostics, for the notebook.
+    """A short written verdict on the return diagnostics.
 
-    A mean smaller than `negligible_ratio` times the standard deviation counts
-    as negligible, which is the first assumption behind the proxy.
+    Parameters
+    ----------
+    diagnostics : pandas.DataFrame
+        Output of `return_diagnostics`.
+    negligible_ratio : float
+        Mean/sd below which the mean counts as negligible.
+
+    Returns
+    -------
+    str
+        One line per series.
     """
     lines = []
     for name, group in diagnostics.groupby("series", sort=False):
@@ -521,10 +730,18 @@ def proxy_assumption_summary(diagnostics: pd.DataFrame,
 def fss_comparison(panel: pd.DataFrame, names: list[str] = PRICE_NAMES) -> pd.DataFrame:
     """Compare the FSS robustness proxy with the plain realised variance.
 
-    Reports how many weeks the FSS correction makes non-positive (and so
-    unusable), and the correlation between the two proxies on the log scale,
-    which is what the models predict. A correlation close to 1 means the
-    correction would not change the modelling.
+    Parameters
+    ----------
+    panel : pandas.DataFrame
+        The weekly panel.
+    names : list of str
+        Price series.
+
+    Returns
+    -------
+    pandas.DataFrame
+        Per series: weeks usable, weeks available for each proxy, weeks where the
+        FSS correction is non-positive, and correlations (log and level).
     """
     rows = []
     for name in names:
@@ -545,14 +762,21 @@ def fss_comparison(panel: pd.DataFrame, names: list[str] = PRICE_NAMES) -> pd.Da
 
 
 def raw_eia_missing_weeks(names: list[str] = EIA_NAMES) -> pd.DataFrame:
-    """Weeks missing from each raw EIA CSV, after that series' first observation.
+    """Weeks missing from each raw EIA CSV after the series starts.
 
-    Two things can be missing: a week present with an empty value, and a week
-    absent from the file altogether. Both are found by laying the series on a
-    complete Friday grid running from its own first to its own last observation,
-    so nothing before a series starts is counted as missing.
+    Each series is laid on a complete Friday grid from its own first to last
+    observation, so nothing before a series begins counts as missing.
 
-    Nothing is filled: this only reports the dates, for stage 3 to act on.
+    Parameters
+    ----------
+    names : list of str
+        Weekly series.
+
+    Returns
+    -------
+    pandas.DataFrame
+        Per series: dates covered, expected weeks, `n_missing`,
+        `n_dates_off_friday_grid`, `missing_dates`.
     """
     rows = []
     for name in names:
@@ -581,12 +805,20 @@ def raw_eia_missing_weeks(names: list[str] = EIA_NAMES) -> pd.DataFrame:
 
 def panel_eia_missing_weeks(panel: pd.DataFrame,
                             names: list[str] = EIA_NAMES) -> pd.DataFrame:
-    """Weeks with a missing EIA value in the panel, after the column starts.
+    """Weeks with a missing EIA value in the panel, after each column starts.
 
-    The panel only holds the sample period, and a series that starts later (only
-    `cushing_stocks`) is NaN before its first value by construction. Those rows
-    are not missing data, so the count starts at each column's first non-missing
-    week.
+    Parameters
+    ----------
+    panel : pandas.DataFrame
+        The weekly panel.
+    names : list of str
+        Weekly series.
+
+    Returns
+    -------
+    pandas.DataFrame
+        Per series: `first_week`, `n_weeks_after_start`, `n_missing_after_start`,
+        `missing_weeks`.
     """
     rows = []
     for name in names:
@@ -610,11 +842,24 @@ def panel_eia_missing_weeks(panel: pd.DataFrame,
 
 def log_rv_gap_to_next(panel: pd.DataFrame, name: str = "wti",
                        week: str = NEGATIVE_PRICE_WEEK) -> dict:
-    """How far one week's log_rv stands above the next-highest week.
+    """How far the highest week's log_rv stands above the next-highest.
 
-    On the log scale a difference is a ratio: a gap of 1.2 log points means the
-    variance of that week was exp(1.2) times the next-worst. This is the number
-    that says whether the most extreme week is an outlier the models will chase.
+    A gap of g log points is a variance exp(g) times larger.
+
+    Parameters
+    ----------
+    panel : pandas.DataFrame
+        The weekly panel.
+    name : str
+        Price series.
+    week : str
+        The week expected to be highest (the negative-price week).
+
+    Returns
+    -------
+    dict
+        Highest and next week with their `log_rv`, `gap_log_points`,
+        `times_larger`, and whether the highest is `week`.
     """
     column = f"{name}_log_rv"
     ranked = panel[column].dropna().sort_values(ascending=False)
@@ -634,6 +879,21 @@ def log_rv_gap_to_next(panel: pd.DataFrame, name: str = "wti",
 
 
 def most_volatile_weeks(panel: pd.DataFrame, name: str = "wti", n: int = 10) -> pd.DataFrame:
-    """The `n` weeks with the highest log realised variance."""
+    """The `n` weeks with the highest log realised variance.
+
+    Parameters
+    ----------
+    panel : pandas.DataFrame
+        The weekly panel.
+    name : str
+        Price series.
+    n : int
+        Number of weeks.
+
+    Returns
+    -------
+    pandas.DataFrame
+        `log_rv`, `rvol_ann` (annualised %), `n_days` and `ret_w` of those weeks.
+    """
     columns = [f"{name}_log_rv", f"{name}_rvol_ann", f"{name}_n_days", f"{name}_ret_w"]
     return panel.nlargest(n, f"{name}_log_rv")[columns]

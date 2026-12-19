@@ -27,21 +27,14 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 NOTEBOOKS_DIR = ROOT / "notebooks"
 
-# The stages of the project, in the order they must run. Add a new notebook here
-# once its draft runs clean from top to bottom (see the drafts/ workflow in the
-# README). Nothing else in this file needs to change.
+# The notebooks of the project, in the order they must run: each one reads only
+# files written by the ones before it. Nothing else in this file needs to change.
 STAGES: list[str] = [
-    "01_download_data.ipynb",
-    "02_clean_data.ipynb",
-    "03_features.ipynb",
-    # the stage 4 and 5 notebooks are still drafts; they are uncommented when
-    # they move from drafts/ into notebooks/
-    # "04a_forecasts_linear_garch.ipynb",
-    # "04b_forecasts_random_forest.ipynb",
-    # "04c_forecasts_lstm.ipynb",
-    # "05_evaluation.ipynb",
-    # "06_backtest.ipynb",
-    # "07_figures_tables.ipynb",
+    "01_get_data.ipynb",          # stage 1: download and convert the EIA data
+    "02_prepare_data.ipynb",      # stages 2-3: clean, weekly panel, features
+    "03_analysis.ipynb",          # stages 4-6: forecasts, evaluation, backtest
+    "04_figures_tables.ipynb",    # stage 7: every figure and table of the paper
+    "05_guide.ipynb",             # reads the results and explains every table and choice
 ]
 
 DEFAULT_TIMEOUT = 900  # seconds allowed for a single cell
@@ -51,7 +44,7 @@ def stage_paths(only: str | None = None) -> list[Path]:
     """The notebooks to run, as full paths, in order.
 
     `only` selects one stage by any unambiguous part of its name, so
-    `--only 02`, `--only 02_clean` and `--only 02_clean_data.ipynb` all work.
+    `--only 02`, `--only 02_prepare` and `--only 02_prepare_data.ipynb` all work.
     """
     paths = [NOTEBOOKS_DIR / name for name in STAGES]
     if only is None:

@@ -1,7 +1,17 @@
-"""Project-wide paths and sample dates.
+"""Every path, date, threshold, grid, seed and setting of the project.
 
-Every notebook imports these values, so the folders and the sample period are
-defined in one place only.
+Imported by every notebook and every module of `src/`, so each number is
+defined in one place only and no notebook types a value of its own.
+
+Read top to bottom: folders and files; the sample and its four periods;
+cleaning rules; feature settings (EIA timing, seasonal norms, scaling,
+clipping, PCA, regimes); model settings and grids; evaluation and model
+selection; figures. Settings frozen before any test number was seen are
+marked as such.
+
+Written with the help of Claude (Anthropic), which was asked to collect the
+project's settings in one file and to explain each one (declared in the paper
+appendix).
 """
 from pathlib import Path
 
@@ -45,7 +55,7 @@ PCA_LOADINGS_PATH = TABLES_DIR / "pca_loadings.csv"
 SAMPLE_START = "2000-01-01"
 SAMPLE_END = "2026-10-30"
 
-# Chronological split (train / tune / test), as in the proposal. The dates refer
+# Chronological split (train / validation / test / final). The dates refer
 # to week t, the week the features describe.
 #
 # SAMPLE_START above is the start of the stage 2 *panel* and is deliberately
@@ -53,7 +63,7 @@ SAMPLE_END = "2026-10-30"
 # for the HAR inputs, so it cannot start on the panel's own first week. The
 # modelling sample start is not fixed here — it is computed in stage 3 as the
 # first Friday on which every feature exists (about late April 2004, because
-# Cushing stocks only begin in 2004) and reported by notebook 03.
+# Cushing stocks only begin in 2004) and reported by 02_prepare_data.
 TRAIN_END = "2014-12-31"   # train:      modelling sample start - 2014
 VALID_END = "2018-12-31"   # validation: 2015 - 2018
 TEST_END = "2024-12-31"    # test:       2019 - 2024, final: 2025 - last week with a target
@@ -136,8 +146,8 @@ DRIFT_FLAG_PCT = 10.0
 
 # Gaussian mixture settings (Lecture 12).
 REGIME_COVARIANCE_TYPE = "full"
-REGIME_N_INIT = 10
-REGIME_STABILITY_SEEDS = 5
+REGIME_N_INIT = 10             # EM restarts per fit; the best one is kept
+REGIME_STABILITY_SEEDS = 5     # seeds compared in the stability check
 
 # Share of training weeks that must keep the same regime label across all seeds
 # for the chosen K to count as stable. Below this the regimes move with the
@@ -157,7 +167,7 @@ SPLIT_NAMES = ("train", "validation", "test", "final")
 NEGATIVE_PRICE_DATE = "2020-04-20"
 NEGATIVE_PRICE_WEEK = "2020-04-24"
 
-# The week whose features are reproduced by hand in notebook 03.
+# The week whose features are reproduced by hand in 02_prepare_data.
 HAND_CHECK_WEEK = "2020-04-17"
 
 # The contract whose last trading day is checked, and that day.
@@ -167,7 +177,7 @@ EXPIRY_CHECK_LAST_TRADING_DAY = "2020-04-21"
 # The two months whose extreme swings dominate the WTI return autocorrelation.
 COVID_WINDOW = ("2020-03-01", "2020-04-30")
 
-# Episodes shown in the volatility ranking of notebook 02.
+# Episodes shown in the volatility ranking of 02_prepare_data.
 VOLATILITY_EPISODES = {
     "COVID crash (Mar-May 2020)": ("2020-03-01", "2020-05-31"),
     "Iraq war (Mar 2003)": ("2003-03-01", "2003-04-30"),
@@ -176,7 +186,7 @@ VOLATILITY_EPISODES = {
     "March-April 2026": ("2026-03-01", "2026-04-30"),
 }
 
-# Weeks whose seasonal averages are checked for look-ahead in notebook 03.
+# Weeks whose seasonal averages are checked for look-ahead in 02_prepare_data.
 SEASONAL_CHECK_WEEKS = ("2008-07-04", "2015-01-02", "2020-04-10", "2026-01-02")
 
 # ---------------------------------------------------------------------------
@@ -213,7 +223,7 @@ PCA_VARIANCE_TARGET = 0.80
 # evidence, Kass & Raftery, 1995).
 REGIME_K_VALUES = (1, 2, 3, 4)
 REGIME_BIC_MARGIN = 10.0
-RANDOM_STATE = 0
+RANDOM_STATE = 0    # one seed for the mixture, PCA, Lasso and random forest: reruns are identical
 
 
 def feature_sets(n_components: int = 0, prefix: str = "") -> dict[str, list[str]]:
@@ -221,13 +231,25 @@ def feature_sets(n_components: int = 0, prefix: str = "") -> dict[str, list[str]
 
     Continuous features enter as their standardised and clipped version, which
     carries the suffix "_z"; the expiry flag and the PCA scores enter as they
-    are. `prefix` selects the price series for the HAR inputs: "" for WTI (the
-    main series) and "brent_" for the Brent robustness run.
+    are.
 
     * har       the three HAR inputs alone, which is the HAR benchmark;
     * base      past volatility and the expiry flag;
     * full      base plus the 12 oil-market features;
     * full_pca  base plus the first `n_components` principal components.
+
+    Parameters
+    ----------
+    n_components : int
+        PCA components in `full_pca`.
+    prefix : str
+        "" for WTI (the main series), "brent_" for the Brent robustness run;
+        applies to the HAR inputs.
+
+    Returns
+    -------
+    dict
+        Set name -> list of column names.
     """
     har = [f"{prefix}{name}_z" for name in ("har_w", "har_m", "har_q")]
     base = har + ["expiry_next_week"]
@@ -252,22 +274,22 @@ LASSO_ALPHAS = [10.0 ** power for power in (-4, -3.5, -3, -2.5, -2, -1.5, -1, -0
 # Random forest (Lecture 6: bagged trees). None lets a tree grow until its
 # leaves are pure, so it is the least restricted depth.
 RF_MAX_DEPTH = (3, 5, 8, None)
-RF_MIN_SAMPLES_LEAF = (5, 10, 20)
-RF_MAX_FEATURES = (0.33, 0.5, 1.0)
-RF_N_ESTIMATORS = 500
+RF_MIN_SAMPLES_LEAF = (5, 10, 20)   # weeks in the smallest leaf
+RF_MAX_FEATURES = (0.33, 0.5, 1.0)  # share of features tried at each split
+RF_N_ESTIMATORS = 500               # trees; more would only add running time
 
 # LSTM (Lectures 7-8). The grid is deliberately small: with about 550 training
 # sequences a larger network would only memorise them.
-LSTM_LOOK_BACK = (4, 12)
-LSTM_UNITS = (4, 8)
-LSTM_DROPOUT = 0.2
-LSTM_L2 = 1e-4
-LSTM_LEARNING_RATE = 1e-3
-LSTM_BATCH_SIZE = 32
-LSTM_MAX_EPOCHS = 200
-LSTM_PATIENCE = 20
+LSTM_LOOK_BACK = (4, 12)      # weeks per input sequence: a month, a quarter
+LSTM_UNITS = (4, 8)           # LSTM units (memory cells)
+LSTM_DROPOUT = 0.2            # share of inputs dropped at each training step
+LSTM_L2 = 1e-4                # L2 penalty on the weights
+LSTM_LEARNING_RATE = 1e-3     # Adam step size (the Keras default)
+LSTM_BATCH_SIZE = 32          # sequences per gradient step
+LSTM_MAX_EPOCHS = 200         # upper bound; early stopping ends sooner
+LSTM_PATIENCE = 20            # epochs without hold-out improvement before stopping
 LSTM_HOLDOUT_SHARE = 0.2      # the latest fifth of the training rows
-LSTM_N_SEEDS = 5
+LSTM_N_SEEDS = 5              # networks averaged per forecast, against seed luck
 
 # GARCH(1,1) (Bollerslev, 1986), fitted with the arch package on daily returns.
 # Zero mean because a daily mean return is indistinguishable from zero, and
@@ -287,6 +309,52 @@ NEWEY_WEST_LAGS = 12
 # one is selected.
 SELECTION_TOLERANCE = 0.01
 
+# Conventional 5% level, used only to count how many coefficients or tests are
+# "significant" in printed summaries; every p-value itself is reported in full.
+SIGNIFICANCE_LEVEL = 0.05
+
+# Frozen before any test number existed: the order the 1% tie rule uses, simplest
+# first. Family order HAR < GARCH < Lasso < random forest < LSTM; within a family
+# base < full_pca < full; a hybrid is more complex than its non-hybrid parent.
+MODEL_SIMPLICITY = [
+    "HAR / har", "GARCH / garch",
+    "Lasso / base", "Lasso / full_pca", "Lasso / full", "Lasso-hybrid / hybrid",
+    "RandomForest / base", "RandomForest / full_pca", "RandomForest / full",
+    "RF-hybrid / hybrid",
+    "LSTM / base", "LSTM / full_pca", "LSTM / full",
+]
+
+# Frozen before any test number existed: the models the plan's robustness checks
+# are run on. The LSTM is left out because one walk-forward run takes minutes.
+ROBUSTNESS_MODELS = [
+    "HAR / har", "GARCH / garch",
+    "Lasso / base", "Lasso / full",
+    "RandomForest / base", "RandomForest / full",
+]
+
+# ---------------------------------------------------------------------------
+# Stage 6: the backtest. Frozen before the final period was opened.
+# ---------------------------------------------------------------------------
+
+# Largest position in WTI, in multiples of capital: caps the weight in very calm weeks.
+BACKTEST_MAX_LEVERAGE = 2.0
+
+# Trading cost per unit of turnover, in basis points: frictionless, then two
+# plausible levels for a front-month futures position, as a sensitivity.
+BACKTEST_COSTS_BP = (0, 5, 10)
+BASIS_POINT = 1e-4
+
+# Time-series momentum looks back one year (Moskowitz, Ooi & Pedersen, 2012).
+BACKTEST_MOMENTUM_WEEKS = YEAR_HORIZON_WEEKS
+
+# Rolling window, in weeks, of the strategy volatility compared with the target.
+BACKTEST_ROLLING_WEEKS = 26
+
+# Weekly variance -> annualised variance in percent squared (x52 weeks, x100^2),
+# the unit MSE is reported in so the numbers are not all printed as 0.0.
+PERCENT = 100
+VARIANCE_TO_ANNUAL_PCT2 = WEEKS_PER_YEAR * PERCENT ** 2
+
 # Stage 4 outputs. The forecast files hold price-derived data, so like the other
 # processed files they are regenerated rather than committed.
 GARCH_FORECASTS_PATH = PROCESSED_DIR / "garch_forecasts.csv"
@@ -294,7 +362,10 @@ FORECASTS_LINEAR_PATH = PROCESSED_DIR / "forecasts_linear.csv"
 FORECASTS_RF_PATH = PROCESSED_DIR / "forecasts_rf.csv"
 FORECASTS_LSTM_PATH = PROCESSED_DIR / "forecasts_lstm.csv"
 
+# The analysis plan, written before any test number existed: only ever read.
 ANALYSIS_PLAN_PATH = RESULTS_DIR / "analysis_plan.md"
+# Result tables written by 03_analysis (and 02_prepare_data for the regimes).
+# They hold no prices, so they are committed.
 TUNING_VALIDATION_PATH = TABLES_DIR / "tuning_validation.csv"
 GARCH_PARAMS_PATH = TABLES_DIR / "garch_params.csv"
 HARX_INSAMPLE_PATH = TABLES_DIR / "harx_insample.csv"
@@ -303,15 +374,46 @@ ROBUSTNESS_PATH = TABLES_DIR / "robustness.csv"
 LASSO_SELECTION_PATH = TABLES_DIR / "lasso_selection.csv"
 RF_IMPORTANCE_PATH = TABLES_DIR / "rf_importance.csv"
 SELECTED_MODEL_PATH = TABLES_DIR / "selected_model.csv"
+BACKTEST_PATH = TABLES_DIR / "backtest.csv"
+BACKTEST_RETURNS_PATH = PROCESSED_DIR / "backtest_returns.csv"
+REGIME_SELECTION_PATH = TABLES_DIR / "regime_selection.csv"
+
+# Figures for the paper: vector PDF for Overleaf and PNG for slides, at print
+# resolution. Okabe-Ito colours stay distinguishable for colour-blind readers.
+FIGURE_DPI = 300
+FIGURE_FORMATS = ("pdf", "png")
+FIGURE_COLOURS = ["#0072B2", "#D55E00", "#009E73", "#CC79A7",
+                  "#E69F00", "#56B4E9", "#F0E442", "#000000"]
+PERIOD_SHADES = {"train": "#FFFFFF", "validation": "#E5F0F8",
+                 "test": "#FBE9DD", "final": "#E3F3EE"}
 
 
 def period_table_path(name: str, period: str):
-    """Path of a per-period evaluation table, e.g. losses_main_validation.csv."""
+    """Path of a per-period evaluation table, e.g. losses_main_validation.csv.
+
+    Parameters
+    ----------
+    name : str
+        Table name without the period, e.g. "losses_main".
+    period : str
+        "validation", "test" or "final".
+
+    Returns
+    -------
+    pathlib.Path
+        `results/tables/<name>_<period>.csv`.
+    """
     return TABLES_DIR / f"{name}_{period}.csv"
 
 
 def split_bounds() -> dict[str, tuple[str | None, str | None]]:
-    """The (exclusive lower, inclusive upper) date bound of each split."""
+    """The (exclusive lower, inclusive upper) date bound of each split.
+
+    Returns
+    -------
+    dict
+        Split name -> (lower, upper); None means open-ended.
+    """
     return {"train": (None, TRAIN_END),
             "validation": (TRAIN_END, VALID_END),
             "test": (VALID_END, TEST_END),
@@ -322,8 +424,20 @@ def period_years(period: str, last_week: str) -> list[int]:
     """The calendar years a forecasting period covers.
 
     The walk-forward re-estimates once per year, so each period is a list of
-    years rather than a pair of dates. `last_week` is the final week that still
-    has a target, which closes the open-ended final period.
+    years rather than a pair of dates.
+
+    Parameters
+    ----------
+    period : str
+        "validation", "test" or "final".
+    last_week : str
+        The final week that still has a target; closes the open-ended final
+        period.
+
+    Returns
+    -------
+    list of int
+        The years, in order.
     """
     import pandas as pd
 

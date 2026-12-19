@@ -1,26 +1,28 @@
-"""Download the EIA data, convert it to CSV and read it back.
+"""Download the EIA data, convert it to CSV, read it back, and record its version.
 
-EIA publishes the full history of each series as an Excel 97 (.xls) file at
-https://www.eia.gov/dnav/pet/hist_xls/<SERIES_ID><frequency>.xls
-(frequency: "d" = daily, "w" = weekly). No account or API key is needed.
+Used by `notebooks/01_get_data.ipynb`; `read_series` is used everywhere.
 
-Those .xls files are used for the 11 weekly series, but NOT for the daily
-prices: the published price files silently skip hundreds of ordinary trading
-days (about 757 for WTI and 900 for Brent). The daily prices therefore come
-from the EIA API v2, which returns the complete series and identical prices on
-the days both sources cover. The API needs a free key, read from the
-environment variable EIA_API_KEY (see the README).
+* The 11 weekly series come from EIA's `.xls` history files
+  (`https://www.eia.gov/dnav/pet/hist_xls/<code>w.xls`, no key needed).
+* The 2 daily prices come from the EIA API v2: the published `.xls` price files
+  silently skip hundreds of trading days. The API needs a free key, read from
+  the environment variable `EIA_API_KEY` (loaded from `.env`, never printed).
 
-The project keeps the data as one CSV per metric, named after the metric:
-    data/raw/weekly/crude_stocks.csv, data/raw/prices/wti.csv, ...
-Each CSV has two columns: date, <metric>.
+Each metric is saved as one CSV with columns `date, <metric>`.
+`data/raw/manifest.csv` records each file's source, download time, coverage
+and SHA-256, so anyone can confirm they have the same data.
 
-Run from the repository root to convert .xls files you downloaded by hand:
+Order in which notebook 01 uses the functions: `download_all`,
+`convert_xls_to_csv`, `download_prices` (with `eia_api_key` and `_api_get`),
+the checks `observations_per_year` and `compare_price_sources`, then
+`build_manifest`.
+
+Run from the repository root to convert .xls files downloaded by hand:
     python -m src.data_utils "path/to/folder/with/xls/files"
 
 Written with the help of Claude (Anthropic), which was asked to produce the
-EIA download, conversion and reading code for this project (declared in the
-paper appendix).
+EIA download (website and API), the .xls conversion, the reading functions
+and the data manifest for this project (declared in the paper appendix).
 """
 from __future__ import annotations
 
@@ -51,6 +53,21 @@ XLS_SIGNATURE = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
 
 @dataclass(frozen=True)
 class Series:
+    """One EIA series: its code, project name, description, units and frequency.
+
+    Attributes
+    ----------
+    series_id : str
+        EIA code, e.g. "RWTC".
+    name : str
+        Name used for the CSV file and its column.
+    description, units : str
+        For tables in the paper.
+    freq : str
+        "d" daily or "w" weekly.
+    group : str
+        "prices" or "weekly".
+    """
     series_id: str    # EIA code
     name: str         # metric name used in the project (CSV file and column name)
     description: str
@@ -60,21 +77,22 @@ class Series:
 
     @property
     def url(self) -> str:
+        """URL of the EIA .xls history file for this series."""
         return EIA_HIST_URL.format(series_id=self.series_id, freq=self.freq)
 
     @property
     def page_url(self) -> str:
-        """Human-readable EIA page for the series (for the README / paper)."""
+        """Human-readable EIA page for the series, for the README and the paper."""
         return EIA_PAGE_URL.format(series_id=self.series_id, freq=self.freq.upper())
 
     @property
     def xls_path(self) -> Path:
-        """Where the original EIA download is kept (not committed)."""
+        """Where the original .xls download is kept (git-ignored)."""
         return RAW_XLS_DIR / f"{self.series_id}{self.freq}.xls"
 
     @property
     def csv_path(self) -> Path:
-        """The CSV used by the rest of the project."""
+        """The CSV the rest of the project reads."""
         folder = RAW_PRICES_DIR if self.group == "prices" else RAW_WEEKLY_DIR
         return folder / f"{self.name}.csv"
 
@@ -118,7 +136,18 @@ WEEKLY_NAMES = [s.name for s in SERIES if s.group == "weekly"]
 
 
 def series_table(series: list[Series] = SERIES) -> pd.DataFrame:
-    """The list of series as a table (for display and for the paper)."""
+    """The list of series as a table, for display and for the paper.
+
+    Parameters
+    ----------
+    series : list of Series
+        Default all 13.
+
+    Returns
+    -------
+    pandas.DataFrame
+        Code, metric, description, units, frequency, CSV path and URL.
+    """
     return pd.DataFrame(
         [
             {"series_id": s.series_id, "metric": s.name, "description": s.description,
@@ -134,10 +163,32 @@ def series_table(series: list[Series] = SERIES) -> pd.DataFrame:
 # ---------------------------------------------------------------------------
 
 def download_series(s: Series, force: bool = False, timeout: int = 60) -> str:
-    """Download one EIA history file into data/raw/xls/. Returns a status string.
+    """Download one EIA .xls history file into `data/raw/xls/`.
 
-    An existing file is kept unless force=True, so the notebook can be re-run
-    quickly and files you copied in by hand are not overwritten.
+    An existing file is kept unless `force`, so reruns are quick. The file is
+    written to a temporary name first, so a failed download never leaves a
+    broken file.
+
+    Parameters
+    ----------
+    s : Series
+        The series.
+    force : bool
+        Download even if the file exists.
+    timeout : int
+        Seconds before giving up.
+
+    Returns
+    -------
+    str
+        "downloaded" or "already present".
+
+    Raises
+    ------
+    requests.HTTPError
+        If EIA answers with an error.
+    ValueError
+        If the answer is not an .xls file.
     """
     if s.xls_path.exists() and not force:
         return "already present"
@@ -159,7 +210,22 @@ def download_series(s: Series, force: bool = False, timeout: int = 60) -> str:
 
 def download_all(series: list[Series] = SERIES, force: bool = False,
                  pause: float = 1.0) -> pd.DataFrame:
-    """Download every series; one failure does not stop the others."""
+    """Download every series; one failure does not stop the others.
+
+    Parameters
+    ----------
+    series : list of Series
+        Series to download.
+    force : bool
+        Re-download existing files.
+    pause : float
+        Seconds between downloads, to be polite to the EIA server.
+
+    Returns
+    -------
+    pandas.DataFrame
+        `series_id`, `status`, `file`.
+    """
     rows = []
     for s in series:
         try:
@@ -177,11 +243,19 @@ def download_all(series: list[Series] = SERIES, force: bool = False,
 # ---------------------------------------------------------------------------
 
 def eia_api_key() -> str:
-    """Read the EIA API key from the environment (loading .env if needed).
+    """Read the EIA API key from the environment, loading `.env` if needed.
 
-    The key is a secret: it is kept in .env, which is in .gitignore, and is
-    never written to a notebook, a CSV or the README. This function returns it
-    for use in a request and nothing else ever prints it.
+    The key is used in requests and nowhere else; nothing in the project prints it.
+
+    Returns
+    -------
+    str
+        The key.
+
+    Raises
+    ------
+    RuntimeError
+        If no key is found, with instructions to create `.env`.
     """
     import os
 
@@ -208,10 +282,27 @@ def eia_api_key() -> str:
 def _api_get(path: str, params: dict, timeout: int = 120) -> dict:
     """One request to the EIA API, with the key kept out of every message.
 
-    `requests.raise_for_status()` and the exceptions raised by `requests` put
-    the full URL — and therefore the key — into their message. So the status is
-    checked by hand and every error is re-raised with a clean message, so the
-    key can never reach a traceback, a log or a notebook output.
+    `requests` puts the full URL, key included, into its error messages, so the
+    status is checked by hand and every error is re-raised with a clean message.
+
+    Parameters
+    ----------
+    path : str
+        Path under the spot-price route.
+    params : dict
+        Query parameters (the key is added here).
+    timeout : int
+        Seconds before giving up.
+
+    Returns
+    -------
+    dict
+        The `response` part of the API's JSON answer.
+
+    Raises
+    ------
+    RuntimeError
+        If the API cannot be reached, refuses the key, or returns another error.
     """
     url = f"{EIA_API_ROUTE}{path}"
     try:
@@ -239,17 +330,26 @@ def _api_get(path: str, params: dict, timeout: int = 120) -> dict:
 
 
 def api_route_metadata() -> dict:
-    """The spot price route's metadata: frequencies, facets and period range.
+    """Metadata of the spot-price route: frequencies, facets and period range.
 
-    Used by notebook 01 to confirm the facet name (`series`) and the codes
-    (RWTC, RBRTE) before downloading, and as the small request that checks the
-    key works.
+    Also the small request that checks the key works.
+
+    Returns
+    -------
+    dict
+        The route metadata.
     """
     return _api_get("/", {})
 
 
 def api_series_names() -> pd.DataFrame:
-    """The series available on the spot price route, with their descriptions."""
+    """The series available on the spot-price route.
+
+    Returns
+    -------
+    pandas.DataFrame
+        `series_id`, `description`.
+    """
     facets = _api_get("/facet/series", {})["facets"]
     return pd.DataFrame(facets).rename(columns={"id": "series_id", "name": "description"})
 
@@ -257,9 +357,23 @@ def api_series_names() -> pd.DataFrame:
 def download_price_series(s: Series) -> pd.Series:
     """Download one daily price series in full from the EIA API.
 
-    The API returns at most 5000 rows per request, so the pages are requested
-    one after another with an increasing `offset` until a short page arrives.
-    Rows are asked for in ascending date order, so the pages join up directly.
+    The API returns at most 5000 rows a request, so pages are requested with an
+    increasing offset until a short page arrives.
+
+    Parameters
+    ----------
+    s : Series
+        A daily price series.
+
+    Returns
+    -------
+    pandas.Series
+        Daily prices, USD per barrel, indexed by date.
+
+    Raises
+    ------
+    ValueError
+        If the API returns duplicated dates.
     """
     rows: list[dict] = []
     offset = 0
@@ -291,8 +405,15 @@ def download_price_series(s: Series) -> pd.Series:
 def read_price_xls(s: Series) -> pd.Series | None:
     """The same price series from the downloaded .xls file, or None if absent.
 
-    Used only to check the API against the published file and to fill the few
-    days the API happens to be missing.
+    Parameters
+    ----------
+    s : Series
+        A daily price series.
+
+    Returns
+    -------
+    pandas.Series or None
+        Daily prices from the published file, USD per barrel.
     """
     if not s.xls_path.exists():
         return None
@@ -300,18 +421,23 @@ def read_price_xls(s: Series) -> pd.Series | None:
 
 
 def download_prices(names: list[str] | None = None, fill_from_xls: bool = True) -> pd.DataFrame:
-    """Write data/raw/prices/<name>.csv from the API, and report what changed.
+    """Write `data/raw/prices/<name>.csv` from the API and report what changed.
 
-    The API is the main source because the .xls price files skip hundreds of
-    trading days. The .xls file is still used for two things:
+    The API is the main source; the .xls file is used to check the prices agree
+    on shared dates and to fill the few days only the .xls has.
 
-    * a check that the two sources agree — the prices must be identical on
-      every date they share;
-    * filling the handful of days that are in the .xls but not in the API
-      (8 for WTI, 9 for Brent), so neither source's gaps survive. Set
-      `fill_from_xls=False` to use the API alone.
+    Parameters
+    ----------
+    names : list of str, optional
+        Price series; default both.
+    fill_from_xls : bool
+        Fill days present only in the .xls file.
 
-    The CSV keeps the format of stage 1: two columns, `date` and `<name>`.
+    Returns
+    -------
+    pandas.DataFrame
+        Per series: rows from each source, price differences, days added by the
+        API, days filled from the .xls, rows saved.
     """
     series = [s for s in SERIES if s.group == "prices"
               and (names is None or s.name in names)]
@@ -350,7 +476,18 @@ def download_prices(names: list[str] | None = None, fill_from_xls: bool = True) 
 
 
 def observations_per_year(name: str) -> pd.Series:
-    """Number of observations per calendar year for one metric, from its CSV."""
+    """Observations per calendar year for one metric.
+
+    Parameters
+    ----------
+    name : str
+        Metric name (CSV file name).
+
+    Returns
+    -------
+    pandas.Series
+        Count per year.
+    """
     values = read_series(name).dropna()
     return values.groupby(values.index.year).size().rename(name).rename_axis("year")
 
@@ -358,11 +495,16 @@ def observations_per_year(name: str) -> pd.Series:
 def compare_price_sources(name: str) -> pd.DataFrame:
     """Compare the API prices with the published .xls file, year by year.
 
-    Returns one row per year with: how many days each source has, how many days
-    the API adds, how many days only the .xls has, and on how many shared dates
-    the two prices disagree. Used by notebook 01 to show that the API fixes the
-    gaps without changing any price. Returns an empty frame if the .xls file has
-    not been downloaded.
+    Parameters
+    ----------
+    name : str
+        Price series.
+
+    Returns
+    -------
+    pandas.DataFrame
+        Per year: rows in each source, days added by the API, days only in the
+        .xls, dates where the prices differ. Empty if the .xls is absent.
     """
     s = SERIES_BY_NAME[name]
     old = read_price_xls(s)
@@ -387,7 +529,13 @@ def compare_price_sources(name: str) -> pd.DataFrame:
 
 
 def weekly_observations_per_year() -> pd.DataFrame:
-    """Observations per year for the 11 weekly EIA series (expect 52 or 53)."""
+    """Observations per year for the 11 weekly series (expected 52 or 53).
+
+    Returns
+    -------
+    pandas.DataFrame
+        Years by series.
+    """
     columns = {s.name: observations_per_year(s.name)
                for s in SERIES if s.group == "weekly"}
     return pd.DataFrame(columns).rename_axis("year")
@@ -400,10 +548,23 @@ def weekly_observations_per_year() -> pd.DataFrame:
 def read_eia_xls(path: Path | str) -> pd.Series:
     """Read one EIA history file and return a date-indexed series.
 
-    The data sheet ("Data 1") has a few title rows, then a header row whose
-    first cell is "Date", then one row per observation. The row "Sourcekey"
-    holds the EIA series code, which is used as the series name, so a file is
-    recognised even if it was renamed (e.g. "RWTCd (1).xls").
+    The file is recognised from the EIA code stored inside it ("Sourcekey"), not
+    its name.
+
+    Parameters
+    ----------
+    path : path-like
+        The .xls file.
+
+    Returns
+    -------
+    pandas.Series
+        Values indexed by date, named after the EIA code.
+
+    Raises
+    ------
+    ValueError
+        If there is no "Date" header row or a date is duplicated.
     """
     raw = pd.read_excel(path, sheet_name="Data 1", header=None, engine="xlrd")
     first_col = raw.iloc[:, 0].astype(str).str.strip()
@@ -434,16 +595,27 @@ def read_eia_xls(path: Path | str) -> pd.Series:
 
 def convert_xls_to_csv(src_dir: Path | str = RAW_XLS_DIR,
                        groups: tuple[str, ...] = ("weekly",)) -> pd.DataFrame:
-    """Convert every EIA .xls file in src_dir to data/raw/<group>/<metric>.csv.
+    """Convert every EIA .xls file in a folder to its named CSV.
 
-    Each file is identified from the series code stored inside it, not from its
-    file name. Files that are not EIA history files, or are not used in the
-    project, are skipped and reported. The original .xls files are not changed.
+    Only the groups in `groups` are written; prices come from the API instead.
+    Unknown or duplicate files are skipped and reported; originals are untouched.
 
-    Only the groups listed in `groups` are written. By default the prices are
-    left out: the published price .xls files skip hundreds of trading days, so
-    `download_prices()` writes those CSVs from the EIA API instead. The price
-    .xls files are still read, for the comparison in notebook 01.
+    Parameters
+    ----------
+    src_dir : path-like
+        Folder with the .xls files.
+    groups : tuple of str
+        Groups to write.
+
+    Returns
+    -------
+    pandas.DataFrame
+        `file`, `series_id`, `saved_as`, `status`.
+
+    Raises
+    ------
+    FileNotFoundError
+        If the folder does not exist.
     """
     src_dir = Path(src_dir).expanduser()
     if not src_dir.is_dir():
@@ -485,18 +657,42 @@ def convert_xls_to_csv(src_dir: Path | str = RAW_XLS_DIR,
 # ---------------------------------------------------------------------------
 
 def read_series(name: str) -> pd.Series:
-    """Read one metric from its CSV, e.g. read_series("crude_stocks")."""
+    """Read one metric from its CSV, e.g. `read_series("crude_stocks")`.
+
+    Parameters
+    ----------
+    name : str
+        Metric name.
+
+    Returns
+    -------
+    pandas.Series
+        Values in the metric's original units, indexed by date.
+
+    Raises
+    ------
+    KeyError
+        If `name` is not one of the 13 series.
+    FileNotFoundError
+        If its CSV has not been written yet (run notebook 01).
+    """
     s = SERIES_BY_NAME[name]
     data = pd.read_csv(s.csv_path, parse_dates=["date"], index_col="date")
     return data[name]
 
 
 def file_sha256(path: Path | str) -> str:
-    """SHA-256 of a file, as hex. Identifies a data file without storing it.
+    """SHA-256 of a file, as hex: identifies a data file without storing it.
 
-    The price CSVs cannot be committed (third-party data), so the manifest
-    records their hash instead: anyone with their own EIA key can regenerate the
-    files and check they got byte-for-byte the same data.
+    Parameters
+    ----------
+    path : path-like
+        The file.
+
+    Returns
+    -------
+    str
+        The hash.
     """
     digest = hashlib.sha256()
     with open(path, "rb") as handle:
@@ -506,10 +702,18 @@ def file_sha256(path: Path | str) -> str:
 
 
 def file_written_utc(path: Path | str) -> str:
-    """When the file was last written, in UTC, to the second.
+    """When a file was last written, in UTC.
 
-    Used as the download date of each series: the CSV is written by the
-    download step, so its modification time is when that data was obtained.
+    Parameters
+    ----------
+    path : path-like
+        The file.
+
+    Returns
+    -------
+    str
+        "YYYY-MM-DD HH:MM:SS UTC". It moves on every rerun even if the content
+        does not; the hash is what identifies the data.
     """
     stamp = datetime.fromtimestamp(Path(path).stat().st_mtime, tz=timezone.utc)
     return stamp.strftime("%Y-%m-%d %H:%M:%S UTC")
@@ -518,9 +722,16 @@ def file_written_utc(path: Path | str) -> str:
 def price_hash_report(series: list[Series] | None = None) -> pd.DataFrame:
     """Compare the price CSVs on disk with the hashes in the manifest.
 
-    The price files are not in Git, so this is how a later stage checks it is
-    reading the same data the manifest describes. One row per price series with
-    the hash recorded, the hash now, and whether they match.
+    Parameters
+    ----------
+    series : list of Series, optional
+        Default the two price series.
+
+    Returns
+    -------
+    pandas.DataFrame
+        Per price series: file, recorded and current hash, `status`, `matches`.
+        Empty if there is no manifest.
     """
     series = [s for s in SERIES if s.group == "prices"] if series is None else series
     if not MANIFEST_PATH.exists():
@@ -548,13 +759,22 @@ def price_hash_report(series: list[Series] | None = None) -> pd.DataFrame:
 
 
 def build_manifest(series: list[Series] = SERIES, save: bool = True) -> pd.DataFrame:
-    """Check every CSV and record what it contains (data/raw/manifest.csv).
+    """Check every CSV and record what it contains in `data/raw/manifest.csv`.
 
-    The manifest documents the data set for the paper: where each series came
-    from, when it was obtained, what it covers, and a SHA-256 hash of the CSV.
-    The hash matters because the price files are third-party data and cannot be
-    committed: the manifest is the record that lets anyone confirm they are
-    using the same data. It contains no prices, so it is safe to commit.
+    The manifest holds no prices, only metadata, so it is safe to commit.
+
+    Parameters
+    ----------
+    series : list of Series
+        Series to record.
+    save : bool
+        Write the manifest file.
+
+    Returns
+    -------
+    pandas.DataFrame
+        Per series: source, URL, whether committed, status, first and last date,
+        rows, missing values, download time (UTC) and SHA-256.
     """
     rows = []
     for s in series:

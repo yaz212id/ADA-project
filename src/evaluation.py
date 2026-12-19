@@ -1,37 +1,45 @@
-"""Losses and tests for comparing volatility forecasts (used by stage 4).
+"""Losses and tests for comparing volatility forecasts.
+
+Used by `notebooks/03_analysis.ipynb` (evaluation section) and, for its demos,
+`notebooks/05_guide.ipynb`.
 
 The models are fitted on `log_rv = ln(rv_adj)`, because the log of realised
-variance is close to normal and additive. But forecasts must NOT be compared on
-that scale. Realised variance is a *noisy proxy* for the volatility we actually
-care about, and Patton (2011) shows that with a noisy proxy only a few loss
-functions rank forecasts in the same order as the (unobservable) true
-volatility would. Those "robust" losses are QLIKE and MSE **on the variance
-scale**. Mean squared error on log variance, and mean absolute error, are not
-robust: they can rank a worse forecast above a better one.
+variance is close to normal. Forecasts are *not* compared on that scale.
+Realised variance is a noisy proxy for the volatility we care about, and
+Patton (2011) shows that with a noisy proxy only a few loss functions rank
+forecasts in the same order the true volatility would: QLIKE and MSE on the
+**variance scale**. MSE on log variance and mean absolute error are not robust.
 
-So the workflow of stage 4 is:
+Order in which the pipeline uses the functions:
 
-1. predict `log_rv`;
-2. convert the prediction back to a variance with `to_variance`, which adds the
-   lognormal correction `exp(mu + s2/2)` — without it every forecast is biased
-   downwards;
-3. score it with `qlike` (the main loss), `mse`, and `mincer_zarnowitz` for
-   bias, using the GLS version of Patton & Sheppard (2009).
+1. `to_variance`        log forecast -> variance forecast, lognormal correction;
+2. `qlike` / `qlike_losses`  the main loss, mean or week by week;
+3. `mse`, `r2_variance`  secondary losses on the variance scale;
+4. `mincer_zarnowitz`   OLS and GLS bias regressions;
+5. `diebold_mariano`    one-sided test of equal accuracy, with
+   `newey_west_variance` for its standard error;
+6. `compare_forecasts`  several models side by side (used by the self-check).
 
-All functions take the **variance scale**. Passing log values is a silent and
-expensive mistake, so the inputs are checked and negative numbers are refused.
+All inputs are on the **variance scale**. Passing log values by mistake is
+silent and costly, so `_check_variance_inputs` refuses negative numbers.
+
+MSE and R-squared are the course's measures (Lecture 4). QLIKE, the
+Mincer-Zarnowitz regression, the Diebold-Mariano test and the Newey-West
+variance come from the forecasting and econometrics literature, not from the
+course: they are evaluation tools, not part of the machine-learning work.
 
 References
 ----------
-Andersen, Bollerslev, Diebold & Labys (2003), "Modeling and forecasting
-    realized volatility", Econometrica 71(2), 579-625.
-Patton (2011), "Volatility forecast comparison using imperfect volatility
-    proxies", Journal of Econometrics 160(1), 246-256.
-Patton & Sheppard (2009), "Evaluating volatility and correlation forecasts",
-    in: Handbook of Financial Time Series, 801-838.
+Andersen, Bollerslev, Diebold & Labys (2003), Econometrica 71(2), 579-625.
+Diebold & Mariano (1995), Journal of Business & Economic Statistics 13(3), 253-263.
+Mincer & Zarnowitz (1969), in Economic Forecasts and Expectations, NBER, 3-46.
+Newey & West (1987), Econometrica 55(3), 703-708.
+Patton (2011), Journal of Econometrics 160(1), 246-256.
+Patton & Sheppard (2009), Handbook of Financial Time Series, 801-838.
 
 Written with the help of Claude (Anthropic), which was asked to produce the
-forecast evaluation code for this project (declared in the paper appendix).
+forecast losses, the Mincer-Zarnowitz and Diebold-Mariano tests and the
+self-check for this project (declared in the paper appendix).
 """
 from __future__ import annotations
 
@@ -43,9 +51,27 @@ def _check_variance_inputs(rv, h, names: tuple[str, str] = ("rv", "h")
                            ) -> tuple[np.ndarray, np.ndarray]:
     """Align two variance series, drop missing pairs and refuse log-scale input.
 
-    Realised variance and a variance forecast are always strictly positive, so
-    a negative value means log values were passed by mistake — the most likely
-    error in this pipeline, and one that would otherwise go unnoticed.
+    A realised variance and a variance forecast are always strictly positive, so
+    a negative value means log values were passed by mistake.
+
+    Parameters
+    ----------
+    rv, h : pandas.Series or array-like
+        Realised variance and forecast variance, weekly variance scale. Two
+        Series are aligned on their index; arrays must have the same length.
+    names : tuple of str
+        Names used in error messages.
+
+    Returns
+    -------
+    tuple of numpy.ndarray
+        The aligned, non-missing values of `rv` and `h`.
+
+    Raises
+    ------
+    ValueError
+        If the lengths differ, nothing is left after dropping missing pairs, a
+        value is negative (looks like a log), or a value is zero or below.
     """
     rv_name, h_name = names
     if isinstance(rv, pd.Series) and isinstance(h, pd.Series):
@@ -88,13 +114,27 @@ def _check_variance_inputs(rv, h, names: tuple[str, str] = ("rv", "h")
 def to_variance(log_pred, s2: float):
     """Turn a forecast of log variance into a forecast of variance.
 
-    If `ln(rv)` is predicted as `mu` with normally distributed errors of
-    variance `s2`, then the mean of `rv` is `exp(mu + s2 / 2)`, not `exp(mu)`.
-    Taking `exp(mu)` alone predicts the *median* and therefore understates the
-    variance every time. `s2` is the variance of the model's residuals on the
-    log scale, measured on the training data.
+    If `ln(rv)` is forecast as `mu` with normal errors of variance `s2`, the mean
+    of `rv` is `exp(mu + s2/2)`. `exp(mu)` alone is the median and is too low on
+    average.
 
-    Pass `s2=0` only to get the median forecast on purpose.
+    Parameters
+    ----------
+    log_pred : pandas.Series or array-like
+        Forecast of `log_rv`, log scale.
+    s2 : float
+        Variance of the model's errors on the log scale, measured without the
+        forecast period. `s2 = 0` returns the median on purpose.
+
+    Returns
+    -------
+    pandas.Series or numpy.ndarray
+        Forecast weekly variance, same shape and index as `log_pred`.
+
+    Raises
+    ------
+    ValueError
+        If `s2` is negative.
     """
     if s2 < 0:
         raise ValueError("s2 is a variance and cannot be negative")
@@ -104,10 +144,20 @@ def to_variance(log_pred, s2: float):
 
 
 def qlike_losses(rv, h) -> np.ndarray:
-    """The QLIKE loss of each observation, rather than their mean.
+    """QLIKE loss of each week, `rv/h - ln(rv/h) - 1`.
 
-    Needed for the week-by-week comparisons: how often one model beats another,
-    and the Diebold-Mariano test, which works on the series of loss differences.
+    Kept week by week for the Diebold-Mariano test and for counting how often one
+    model beats another.
+
+    Parameters
+    ----------
+    rv, h : pandas.Series or array-like
+        Realised and forecast weekly variance, variance scale.
+
+    Returns
+    -------
+    numpy.ndarray
+        One loss per week, unitless, 0 for a perfect forecast.
     """
     rv_values, h_values = _check_variance_inputs(rv, h)
     ratio = rv_values / h_values
@@ -115,12 +165,24 @@ def qlike_losses(rv, h) -> np.ndarray:
 
 
 def newey_west_variance(values, lags: int) -> float:
-    """Long-run variance of a mean, allowing for autocorrelation.
+    """Long-run variance of a series, allowing for autocorrelation (Newey & West, 1987).
 
-    Weekly loss differences are correlated from one week to the next, so the
-    ordinary variance of the mean would be too small and any test built on it
-    too confident. The Bartlett weights `1 - j/(lags+1)` taper the
-    autocovariances so the estimate stays positive.
+    Weekly loss differences are correlated from one week to the next, so the plain
+    variance would make a test too confident. Bartlett weights `1 - j/(lags+1)`
+    keep the estimate positive.
+
+    Parameters
+    ----------
+    values : array-like
+        The series, for example weekly QLIKE loss differences.
+    lags : int
+        Number of autocovariances included.
+
+    Returns
+    -------
+    float
+        Long-run variance of one observation, floored at 0. Divide by the number
+        of observations for the variance of the mean.
     """
     values = np.asarray(values, dtype="float64")
     centred = values - values.mean()
@@ -135,10 +197,29 @@ def newey_west_variance(values, lags: int) -> float:
 def diebold_mariano(rv, h_model, h_against, lags: int = 12) -> dict:
     """One-sided Diebold-Mariano test on QLIKE losses: is `h_model` better?
 
-    Tests whether the average loss difference `loss(model) - loss(against)` is
-    below zero, using a Newey-West variance (Diebold & Mariano, 1995). A small
-    p-value says the first model really does have the lower loss rather than
-    being lucky on these particular weeks. Not a course method.
+    Not a course method (Diebold & Mariano, 1995). Tests whether the mean of
+    `QLIKE(model) - QLIKE(against)` is below zero, with a Newey-West variance.
+
+    Parameters
+    ----------
+    rv : pandas.Series or array-like
+        Realised weekly variance, variance scale.
+    h_model, h_against : pandas.Series or array-like
+        The two forecasts, variance scale, for the same weeks as `rv`.
+    lags : int
+        Newey-West lags.
+
+    Returns
+    -------
+    dict
+        `n_weeks`; `mean_loss_difference` (negative = `h_model` better);
+        `dm_statistic`; `p_value_one_sided` (small = `h_model` significantly
+        better). The statistic and p-value are NaN if the differences never vary.
+
+    Raises
+    ------
+    ValueError
+        If the two forecasts cover a different number of weeks.
     """
     from scipy import stats
 
@@ -163,54 +244,98 @@ def diebold_mariano(rv, h_model, h_against, lags: int = 12) -> dict:
 
 
 def qlike(rv, h) -> float:
-    """QLIKE loss: mean of `rv/h - ln(rv/h) - 1`. Lower is better. MAIN loss.
+    """QLIKE loss, the mean of `rv/h - ln(rv/h) - 1`; the main loss of the project.
 
-    This is Patton's (2011) QLIKE shifted so that a perfect forecast scores
-    exactly 0; the shift is a constant, so it ranks forecasts identically to
-    the usual `ln(h) + rv/h`. It is robust to noise in the proxy, and it
-    penalises *under*-prediction far more than over-prediction, which is the
-    behaviour wanted for a risk measure.
+    Patton's (2011) QLIKE, a loss from the volatility literature rather than a
+    course method, shifted by a constant so a perfect forecast scores 0;
+    the shift does not change any ranking. Robust to proxy noise, and it punishes
+    under-prediction more than over-prediction, as a risk measure should.
+
+    Parameters
+    ----------
+    rv, h : pandas.Series or array-like
+        Realised and forecast weekly variance, variance scale.
+
+    Returns
+    -------
+    float
+        Mean loss, unitless; lower is better, 0 is perfect.
     """
     return float(np.mean(qlike_losses(rv, h)))
 
 
 def mse(rv, h) -> float:
-    """Mean squared error on the variance scale: mean of `(rv - h)^2`.
+    """Mean squared error on the variance scale, `mean((rv - h)^2)`.
 
-    Also robust to proxy noise (Patton, 2011), but dominated by the few most
-    volatile weeks, so it is reported next to QLIKE rather than instead of it.
-    Note this is MSE of the *variance*, not of `log_rv`, which is not robust.
+    The course's MSE (Lecture 4). Robust to proxy noise (Patton, 2011) but dominated by the few most volatile
+    weeks, so reported next to QLIKE. Multiply both inputs by
+    `config.VARIANCE_TO_ANNUAL_PCT2` to get it in annualised percent squared.
+
+    Parameters
+    ----------
+    rv, h : pandas.Series or array-like
+        Realised and forecast variance, on the same (variance) scale.
+
+    Returns
+    -------
+    float
+        MSE in the squared units of the inputs; lower is better.
     """
     rv_values, h_values = _check_variance_inputs(rv, h)
     return float(np.mean((rv_values - h_values) ** 2))
 
 
 def r2_variance(rv, h) -> float:
-    """Share of the variance of `rv` explained, on the variance scale.
+    """R-squared on the variance scale, `1 - MSE / var(rv)`.
 
-    `1 - MSE / var(rv)`, the course's R-squared applied to the variance scale so
-    that it matches the losses above. It can be negative, which simply means the
-    forecast does worse than predicting the sample mean.
+    The course's R-squared applied to variances so it matches the losses. It can
+    be negative: the forecast then does worse than the sample mean.
+
+    Parameters
+    ----------
+    rv, h : pandas.Series or array-like
+        Realised and forecast weekly variance, variance scale.
+
+    Returns
+    -------
+    float
+        Share of the variance of `rv` explained; 1 is perfect.
     """
     rv_values, h_values = _check_variance_inputs(rv, h)
     denominator = np.mean((rv_values - rv_values.mean()) ** 2)
     return float(1 - np.mean((rv_values - h_values) ** 2) / denominator)
 
 
-def mincer_zarnowitz(rv, h) -> pd.DataFrame:
+def mincer_zarnowitz(rv, h, lags: int = 12) -> pd.DataFrame:
     """Regress `rv = a + b*h + e` to test whether a forecast is unbiased.
 
-    A forecast is unbiased when `a = 0` and `b = 1`. The function returns both:
+    Not a course method (Mincer & Zarnowitz, 1969). An unbiased forecast has
+    `a = 0` and `b = 1`. Both OLS and GLS (weighted
+    least squares with weights `1/h^2`, Patton & Sheppard, 2009) are reported:
+    variance-forecast errors grow with the forecast, so OLS is dominated by the
+    most volatile weeks. `rv` and `h` are scaled by the same constant before
+    fitting, for numerical stability; that leaves `b` and the test unchanged and
+    `a` is scaled back. The joint test uses a Newey-West (HAC) covariance, like
+    the Diebold-Mariano test: weekly forecast errors are autocorrelated and
+    heteroskedastic, so plain OLS standard errors would be too small.
 
-    * **OLS** — the textbook version;
-    * **GLS** — weighted least squares with weights `1/h^2`, as recommended by
-      Patton & Sheppard (2009). The errors of a variance forecast grow with the
-      level of the forecast, so OLS is dominated by the most volatile weeks;
-      weighting by `1/h^2` makes the test informative about the whole sample.
+    Parameters
+    ----------
+    rv, h : pandas.Series or array-like
+        Realised and forecast weekly variance, variance scale.
+    lags : int
+        Newey-West lag truncation (`config.NEWEY_WEST_LAGS` in the notebooks).
 
-    Columns: `a`, `b`, `r2`, `p_joint` (p-value of the joint test `a = 0` and
-    `b = 1`) and `n`. A `p_joint` below 0.05 rejects unbiasedness. For the GLS
-    row, `r2` is the weighted R-squared and is not comparable with the OLS one.
+    Returns
+    -------
+    pandas.DataFrame
+        Index `OLS`, `GLS`; columns `a` (weekly variance units), `b`, `r2`
+        (weighted for GLS), `p_joint` (p-value of `a = 0, b = 1`), `n`.
+
+    Raises
+    ------
+    ValueError
+        If the forecast is constant: the intercept and slope cannot be separated.
     """
     import statsmodels.api as sm  # imported here so stage 2 does not need it
 
@@ -241,7 +366,8 @@ def mincer_zarnowitz(rv, h) -> pd.DataFrame:
         ("OLS", sm.OLS(endog, exog)),
         ("GLS", sm.WLS(endog, exog, weights=1.0 / (h_values * scale) ** 2)),
     ):
-        fit = model.fit()
+        # HAC covariance: the joint test must allow for autocorrelated errors
+        fit = model.fit(cov_type="HAC", cov_kwds={"maxlags": lags})
         joint = fit.f_test("const = 0, forecast = 1")
         rows[label] = {
             "a": float(fit.params["const"]) / scale,   # back to the original units
@@ -256,9 +382,18 @@ def mincer_zarnowitz(rv, h) -> pd.DataFrame:
 def compare_forecasts(rv, forecasts: dict[str, object]) -> pd.DataFrame:
     """Score several forecasts of the same target, best QLIKE first.
 
-    `forecasts` maps a model name to its variance forecast. Returns one row per
-    model with QLIKE, MSE, variance-scale R-squared, and the GLS Mincer-Zarnowitz
-    slope and p-value.
+    Parameters
+    ----------
+    rv : pandas.Series or array-like
+        Realised weekly variance, variance scale.
+    forecasts : dict
+        Model name -> forecast variance, variance scale.
+
+    Returns
+    -------
+    pandas.DataFrame
+        One row per model: `qlike`, `mse`, `r2_variance`, and the GLS
+        Mincer-Zarnowitz `mz_gls_b`, `mz_gls_p` (NaN for a constant forecast).
     """
     rows = []
     for name, h in forecasts.items():

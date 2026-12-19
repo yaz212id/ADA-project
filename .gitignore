@@ -12,7 +12,7 @@ data/processed/*.csv
 # Unfinished downloads
 *.part
 
-# Testing area: every notebook change is tried here first, never submitted
+# Old scratch folder from before the merge into five notebooks; never committed
 drafts/
 
 # Python caches and notebook checkpoints
@@ -31,3 +31,15 @@ env/
 .idea/
 .DS_Store
 Thumbs.db
+
+# Local progress log written while working on the project
+PROGRESS.md
+
+# Instructions for Claude Code while working on the project
+ADA_PROMPT.md
+
+# Local backup of the old drafts/ folder, never committed
+ADA_drafts_backup_*.zip
+
+# Logs of local runs of run_all.py
+run_logs/

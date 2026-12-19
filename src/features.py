@@ -1,29 +1,44 @@
-"""Stage 3: build the forecast target and the features.
+"""Forecast target and features, one row per week ending Friday.
 
-One row per week ending Friday. Every value in a row is known at the close of
-that Friday, and the target is next week's volatility:
+Used by `notebooks/02_prepare_data.ipynb` (features part) and, for its
+robustness variants, `notebooks/03_analysis.ipynb`.
 
-* **target** `y = log_rv` of week t+1 (WTI; Brent as a robustness check), with
-  `y_var = rv_adj` of week t+1 kept as well, because stage 4 scores forecasts on
-  the variance scale;
-* **HAR inputs** past volatility over 1, 4 and 12 weeks (Corsi, 2009, in logs);
-* **12 oil-market features** from the EIA weekly series, each aligned so that
-  week t only sees an EIA week published on or before Friday t;
-* **an expiry flag** for the WTI futures contract, which is known years ahead.
+Each row holds only information known at the close of Friday t; the target is
+next week's volatility.
 
-Three rules hold everywhere in this module:
+* target `y = log_rv` of week t+1 (log scale) and `y_var = rv_adj` of week t+1
+  (variance scale, for QLIKE); the same for Brent;
+* HAR inputs: past volatility over 1, 4 and 12 weeks, in logs (Corsi, 2009);
+* 12 oil-market features from the EIA weekly series, aligned so week t sees
+  only an EIA week published by Friday t;
+* `expiry_next_week`, from the WTI futures calendar, known years in advance.
 
-1. *No look-ahead.* The EIA alignment reuses `cleaning.align_eia_to_weeks`, so
-   week t sees the EIA week ending t-7 or earlier. Seasonal averages use only
-   *previous* years. The expiry calendar is published in advance.
-2. *Training only.* The scaler, the clipping limits, the PCA and the Gaussian
-   mixture are all fitted on training rows and then applied to every row.
-3. *The feature list is frozen.* It lives in `config.OIL_FEATURES` and
-   `config.BASE_FEATURES`; stage 4 adds nothing.
+Order in which `build_features` uses the functions:
+
+1. `eia_history`, `seasonal_average`, `build_oil_features`;
+2. `cleaning.align_eia_to_weeks` (reused, not copied), `last_trading_days`,
+   `expiry_next_week`, `build_targets`, `build_har_inputs`;
+3. `assign_splits`, then on training rows only: `fit_standard_scaler`
+   (Lecture 6), `fit_clip_limits`, `drift_report`, `apply_clipping`;
+4. `fit_pca`, `pca_scores`, `pca_loadings` (Lecture 11);
+5. `regime_inputs`, `regime_bic_table`, `regime_stability_table`,
+   `choose_regime_count`, `fit_regimes`, `regime_labels` (Lecture 12).
+
+Rules: no look-ahead (EIA release lag, seasonal averages from earlier years
+only); everything is fitted on training rows; the feature list is frozen in
+`config.py`.
+
+References
+----------
+Corsi (2009), Journal of Financial Econometrics 7(2), 174-196.
+Geman & Ohana (2009), Energy Economics 31(4), 576-585.
+Kass & Raftery (1995), Journal of the American Statistical Association 90, 773-795.
+Pindyck (2001), The Energy Journal 22(3), 1-29.
 
 Written with the help of Claude (Anthropic), which was asked to produce the
-feature construction, scaling, PCA and regime code for this project (declared
-in the paper appendix).
+feature construction, the expiry calendar, the training-only scaling and
+clipping, the PCA and the regime code for this project (declared in the paper
+appendix).
 """
 from __future__ import annotations
 
@@ -58,7 +73,20 @@ STABILITY_SEEDS = tuple(range(REGIME_STABILITY_SEEDS))
 # ---------------------------------------------------------------------------
 
 def _week_positions(index: pd.DatetimeIndex) -> tuple[dict, list]:
-    """Map (ISO year, ISO week) to its position on the weekly grid."""
+    """Map each (ISO year, ISO week) to its position on the weekly grid.
+
+    Parameters
+    ----------
+    index : pandas.DatetimeIndex
+        Weekly dates in order.
+
+    Returns
+    -------
+    by_key : dict
+        (iso_year, iso_week) -> integer position.
+    keys : list of tuple
+        The (iso_year, iso_week) of each position.
+    """
     calendar = index.isocalendar()
     keys = list(zip(calendar["year"].astype(int), calendar["week"].astype(int)))
     return {key: position for position, key in enumerate(keys)}, keys
@@ -66,17 +94,31 @@ def _week_positions(index: pd.DatetimeIndex) -> tuple[dict, list]:
 
 def _seasonal_positions(by_key: dict, iso_year: int, iso_week: int,
                         own_position: int, years: int, week_window: int) -> list[int]:
-    """Positions of the comparable weeks in the previous `years` years.
+    """Positions of the comparable weeks in the previous years.
 
-    For each earlier year the same ISO week is located on the grid and its
-    neighbours are taken **by position**, not by week number. That is what makes
-    "the same week of the year, plus or minus one week" wrap correctly: for ISO
-    week 1 the window reaches back into week 52 or 53 of the year before,
-    instead of looking for a week 0 that does not exist. A year with only 52
-    weeks is anchored on its week 52 when the target is week 53.
+    The same ISO week is found in each earlier year and its neighbours are taken
+    by position, so "the same week plus or minus one" wraps correctly across New
+    Year (week 1 reaches back into week 52 or 53). Only positions strictly before
+    the target are returned, so a seasonal average never contains the present or
+    the future.
 
-    Only positions strictly before the target week are returned, so a seasonal
-    average can never contain the present or the future.
+    Parameters
+    ----------
+    by_key : dict
+        From `_week_positions`.
+    iso_year, iso_week : int
+        The week being described.
+    own_position : int
+        Its position on the grid.
+    years : int
+        How many earlier years.
+    week_window : int
+        Weeks either side.
+
+    Returns
+    -------
+    list of int
+        Grid positions to average.
     """
     positions = []
     for back in range(1, years + 1):
@@ -87,6 +129,7 @@ def _seasonal_positions(by_key: dict, iso_year: int, iso_week: int,
             continue
         for offset in range(-week_window, week_window + 1):
             candidate = anchor + offset
+            # strictly before the week described: no seasonal norm uses the present
             if 0 <= candidate < own_position:
                 positions.append(candidate)
     return positions
@@ -98,14 +141,20 @@ def seasonal_average(values: pd.Series,
                      min_values: int = SEASONAL_MIN_VALUES) -> pd.Series:
     """What this week of the year usually looks like, from earlier years only.
 
-    For each week, averages the values observed in the same ISO week of the
-    previous `years` years together with the `week_window` weeks either side, so
-    up to 5 * 3 = 15 values. Weeks of the *current* year are never used, and the
-    helper above only ever returns earlier positions, so the average cannot
-    contain information from the week being described or from any later week.
+    Averages the same ISO week, plus or minus `week_window` weeks, over the
+    previous `years` years: at most 15 values. Fewer than `min_values` gives NaN.
 
-    Fewer than `min_values` available values gives NaN rather than an average
-    resting on too little history.
+    Parameters
+    ----------
+    values : pandas.Series
+        Weekly EIA series (or its change), indexed by week-ending Friday.
+    years, week_window, min_values : int
+        From `config.SEASONAL_*`.
+
+    Returns
+    -------
+    pandas.Series
+        The seasonal norm, same index and units as `values`.
     """
     by_key, keys = _week_positions(values.index)
     data = values.to_numpy(dtype="float64")
@@ -126,8 +175,20 @@ def seasonal_average_sources(values: pd.Series, week: pd.Timestamp,
                              week_window: int = SEASONAL_WEEK_WINDOW) -> pd.DataFrame:
     """The individual values behind one seasonal average, for the hand-check.
 
-    Returns the date, ISO year and ISO week of every value used, so a reader can
-    confirm that all of them come from earlier years.
+    Parameters
+    ----------
+    values : pandas.Series
+        Weekly EIA series.
+    week : pandas.Timestamp
+        The EIA week being described.
+    years, week_window : int
+        As in `seasonal_average`.
+
+    Returns
+    -------
+    pandas.DataFrame
+        Indexed by date, with `iso_year`, `iso_week` and `value` of every value
+        used, so a reader can confirm they all come from earlier years.
     """
     by_key, keys = _week_positions(values.index)
     calendar = values.index.isocalendar()
@@ -153,14 +214,23 @@ def eia_history(names: list[str] | None = None,
                 max_ffill: int = MAX_FORWARD_FILL_WEEKS) -> pd.DataFrame:
     """The full EIA weekly history on a complete Friday grid, lightly filled.
 
-    The features need the whole history, not the 2000+ panel, because the
-    seasonal averages reach five years back. Each series is laid on a complete
-    grid of Fridays so that a week EIA skipped becomes a visible gap, then a gap
-    of a single week is carried forward from the week before it. Longer gaps are
-    left missing and the rows that depend on them are dropped later.
+    The features need the whole history (seasonal averages reach five years
+    back). A week EIA skipped becomes a visible gap; a gap of
+    `MAX_FORWARD_FILL_WEEKS` week is carried forward from the week before, never
+    from later; longer gaps stay missing.
 
-    Stage 2 reported where those gaps are: six weeks in 1982-83 for several
-    series and one in 1991, all long before the modelling sample starts.
+    Parameters
+    ----------
+    names : list of str, optional
+        Weekly series; default all 11.
+    max_ffill : int
+        Longest gap carried forward, in weeks.
+
+    Returns
+    -------
+    pandas.DataFrame
+        Index `eia_week` (week-ending Friday); one column per series in its
+        original EIA units.
     """
     names = cl.EIA_NAMES if names is None else names
     series = {name: read_series(name) for name in names}
@@ -181,26 +251,26 @@ def eia_history(names: list[str] | None = None,
 # ---------------------------------------------------------------------------
 
 def build_oil_features(history: pd.DataFrame | None = None) -> pd.DataFrame:
-    """The 12 oil-market features, indexed by EIA week-ending Friday.
+    """The 12 oil-market features, indexed by EIA week.
 
-    Levels are deliberately avoided. US crude production more than doubled over
-    the sample, exports went from nil to millions of barrels a day once the 1975
-    export ban was lifted in late 2015, and the SPR was drawn down heavily in
-    2022; a model fed levels would mostly learn those trends. Changes,
-    surprises and deviations from the seasonal norm are comparable across the
-    whole sample.
+    Levels are avoided: production doubled, exports opened in 2015 and the SPR was
+    drawn down in 2022, so a model on levels would learn trends. Three shapes:
+    **surprise** (change minus the usual change for the week of the year: the
+    news), **deviation** (level over the usual level, minus 1: scarcity, the
+    quantity the theory of storage links to volatility, Pindyck 2001; Geman &
+    Ohana 2009), and plain **changes** where no seasonal norm fits.
 
-    Three shapes of feature:
+    Parameters
+    ----------
+    history : pandas.DataFrame, optional
+        Output of `eia_history`.
 
-    * **surprise** = this week's change minus the usual change for this week of
-      the year — the news in the report;
-    * **deviation** = level divided by the usual level for this week of the
-      year, minus 1 — how scarce or plentiful oil is relative to normal, the
-      quantity the theory of storage links to volatility (Pindyck, 2001; Geman
-      & Ohana, 2009, find low crude inventories go with higher volatility);
-    * **change** = a plain difference, for the series with too little history
-      for a seasonal average (Cushing) or where a difference is the natural
-      measure.
+    Returns
+    -------
+    pandas.DataFrame
+        Index `eia_week`; columns `config.OIL_FEATURES`. Surprises and changes in
+        thousand barrels (or thousand barrels a day), deviations as fractions,
+        utilisation in percentage points, demand change as a fraction.
     """
     history = eia_history() if history is None else history
     features = {}
@@ -244,21 +314,40 @@ def build_oil_features(history: pd.DataFrame | None = None) -> pd.DataFrame:
 # ---------------------------------------------------------------------------
 
 def business_days(name: str = "wti") -> pd.DatetimeIndex:
-    """The days the market traded, taken as the days with a WTI spot price."""
+    """The days the market traded, taken as the days with a WTI spot price.
+
+    Parameters
+    ----------
+    name : str
+        Price series.
+
+    Returns
+    -------
+    pandas.DatetimeIndex
+        Trading days.
+    """
     return pd.DatetimeIndex(read_series(name).dropna().index)
 
 
 def last_trading_days(days: pd.DatetimeIndex | None = None) -> pd.DataFrame:
     """The last trading day of every WTI front-month contract.
 
-    The contract rule: trading stops **3 business days before the 25th calendar
-    day of the month before delivery**, or **4 business days before the 25th**
-    when the 25th is not a business day. So the May 2020 contract, whose
-    delivery month is May, is governed by 25 April 2020 — a Saturday, hence four
-    business days back, which is 21 April 2020: the day WTI settled at -36.98.
+    Contract rule: trading stops `EXPIRY_BUSINESS_DAYS_BEFORE` business days
+    before the 25th of the month before delivery, or one more when the 25th is
+    not a business day. Example: the May 2020 contract is governed by
+    25 April 2020, a Saturday, so trading stopped four business days earlier,
+    on 21 April 2020, the day after the spot price settled at -36.98.
 
-    Returns one row per delivery month with the reference 25th, whether it was a
-    business day, and the last trading day.
+    Parameters
+    ----------
+    days : pandas.DatetimeIndex, optional
+        Business days; default the WTI trading days.
+
+    Returns
+    -------
+    pandas.DataFrame
+        One row per delivery month: `delivery_month`, `reference_25th`,
+        `25th_is_business_day`, `business_days_back`, `last_trading_day`.
     """
     days = business_days() if days is None else days
     trading = pd.DatetimeIndex(sorted(days))
@@ -290,9 +379,20 @@ def expiry_next_week(week_index: pd.DatetimeIndex,
                      expiries: pd.DataFrame | None = None) -> pd.Series:
     """1 when a contract's last trading day falls in week t+1, else 0.
 
-    Week t+1 runs from the Monday after Friday t to the following Friday, that
-    is from t+3 to t+7. The expiry calendar is published years ahead, so knowing
-    at Friday t that a contract expires next week is not look-ahead.
+    Week t+1 runs from the Monday after Friday t to the next Friday. The calendar
+    is published years ahead, so this is not look-ahead.
+
+    Parameters
+    ----------
+    week_index : pandas.DatetimeIndex
+        Week-ending Fridays.
+    expiries : pandas.DataFrame, optional
+        Output of `last_trading_days`.
+
+    Returns
+    -------
+    pandas.Series
+        0/1 flag named `expiry_next_week`.
     """
     expiries = last_trading_days() if expiries is None else expiries
     last_days = pd.DatetimeIndex(expiries["last_trading_day"])
@@ -310,12 +410,22 @@ def expiry_next_week(week_index: pd.DatetimeIndex,
 # ---------------------------------------------------------------------------
 
 def build_targets(panel: pd.DataFrame, names: list[str] | None = None) -> pd.DataFrame:
-    """Next week's volatility, on the log scale and on the variance scale.
+    """Next week's volatility, log scale and variance scale.
 
-    `y` is `log_rv` of week t+1 and `y_var` is `rv_adj` of week t+1, both shifted
-    back by one row so that they sit next to the features that must predict
-    them. Models are fitted on `y`; stage 4 scores them on `y_var`, because
-    QLIKE needs the variance scale.
+    `y` is `log_rv` of week t+1 and `y_var` is `rv_adj` of week t+1, shifted back
+    one row so they sit next to the features that must predict them.
+
+    Parameters
+    ----------
+    panel : pandas.DataFrame
+        Weekly panel from `cleaning.build_weekly_panel`.
+    names : list of str, optional
+        Price series; Brent columns get a `brent_` prefix.
+
+    Returns
+    -------
+    pandas.DataFrame
+        `y`, `y_var` (and `brent_y`, `brent_y_var`), indexed by week t.
     """
     names = cl.PRICE_NAMES if names is None else names
     columns = {}
@@ -329,10 +439,20 @@ def build_targets(panel: pd.DataFrame, names: list[str] | None = None) -> pd.Dat
 def build_har_inputs(panel: pd.DataFrame, names: list[str] | None = None) -> pd.DataFrame:
     """Past volatility over 1, 4 and 12 weeks, in logs (Corsi, 2009).
 
-    Each column is the log of the average `rv_adj` over a window **ending at
-    week t**, so it uses only volatility already observed. `har_w` is simply
-    `log(rv_adj_t)`. Taking the log of the average, rather than the average of
-    the logs, keeps the three inputs on the same scale as the target.
+    Each is the log of the mean `rv_adj` over a window ending at week t, so only
+    observed volatility is used, on the same log scale as the target.
+
+    Parameters
+    ----------
+    panel : pandas.DataFrame
+        Weekly panel.
+    names : list of str, optional
+        Price series.
+
+    Returns
+    -------
+    pandas.DataFrame
+        `har_w`, `har_m`, `har_q` (log scale), with `brent_` versions.
     """
     names = cl.PRICE_NAMES if names is None else names
     columns = {}
@@ -353,11 +473,22 @@ def assign_splits(week_index: pd.DatetimeIndex,
                   train_end: str = TRAIN_END,
                   valid_end: str = VALID_END,
                   test_end: str = TEST_END) -> pd.Series:
-    """Label each week train / validation / test / final, by the date of week t.
+    """Label each week train / validation / test / final by the date of week t.
 
-    The split is chronological and never random: a model is only ever trained on
-    weeks that came before the weeks it is tested on. The final period is the
-    hold-out that stage 4 looks at once, after the test period is settled.
+    Chronological, never random (unlike the random split of Lecture 4):
+    shuffling a time series would let a model learn from the future.
+
+    Parameters
+    ----------
+    week_index : pandas.DatetimeIndex
+        Week-ending Fridays.
+    train_end, valid_end, test_end : str
+        Upper bounds from `config.py`.
+
+    Returns
+    -------
+    pandas.Series
+        The split label of each week.
     """
     labels = pd.Series("final", index=week_index, name="split", dtype="object")
     labels[week_index <= pd.Timestamp(train_end)] = "train"
@@ -374,17 +505,27 @@ def assign_splits(week_index: pd.DatetimeIndex,
 
 def fit_standard_scaler(frame: pd.DataFrame, train_mask: pd.Series,
                         columns: list[str] | None = None):
-    """Lecture 6: fit z = (x - mu) / sigma on the TRAINING rows only.
+    """Lecture 6: fit z = (x - mean) / sd on the TRAINING rows only.
 
-    Uses `sklearn.preprocessing.StandardScaler`, which divides by a standard
-    deviation computed with 1/n — the same definition as the lecture, and not
-    pandas' default 1/(n-1). Fitting on training rows alone is what keeps the
-    validation and test years out of the model: the scaler stores the training
-    mean and standard deviation and those same numbers are then applied to
-    every row.
+    Uses `sklearn.preprocessing.StandardScaler`, whose standard deviation divides
+    by n as in the lecture. Fitting on training rows keeps later years out of the
+    model.
 
-    Returns the fitted scaler and a small table of its parameters, so they can
-    be saved to results/tables/scaler_params.csv and inspected.
+    Parameters
+    ----------
+    frame : pandas.DataFrame
+        Feature table.
+    train_mask : pandas.Series of bool
+        Training rows.
+    columns : list of str, optional
+        Features to scale; default `CONTINUOUS_FEATURES`.
+
+    Returns
+    -------
+    scaler : sklearn.preprocessing.StandardScaler
+        The fitted scaler.
+    params : pandas.DataFrame
+        `feature`, `train_mean`, `train_std` (feature units), `n_train`.
     """
     from sklearn.preprocessing import StandardScaler
 
@@ -401,21 +542,39 @@ def fit_standard_scaler(frame: pd.DataFrame, train_mask: pd.Series,
 
 def fit_scaler(frame: pd.DataFrame, train_mask: pd.Series,
                columns: list[str] | None = None) -> pd.DataFrame:
-    """The training mean and standard deviation of each feature, as a table.
+    """Training mean and standard deviation of each feature, as a table.
 
-    A thin wrapper around `fit_standard_scaler` for the places that only need
-    the numbers, such as the saved table and the notebook's check that the
-    scaler really was fitted on the training rows.
+    Parameters
+    ----------
+    frame, train_mask, columns
+        As in `fit_standard_scaler`.
+
+    Returns
+    -------
+    pandas.DataFrame
+        The `params` table of `fit_standard_scaler`.
     """
     return fit_standard_scaler(frame, train_mask, columns=columns)[1]
 
 
 def apply_scaler(frame: pd.DataFrame, params: pd.DataFrame) -> pd.DataFrame:
-    """Standardise every feature with the stored training mean and deviation.
+    """Standardise features with a saved table of training means and deviations.
 
-    Takes the parameter table rather than the fitted object, so a scaling can
-    be reproduced from the saved CSV alone. `StandardScaler` already replaces a
-    zero standard deviation with 1, and so does this.
+    Takes the table rather than the fitted object, so a scaling can be reproduced
+    from the CSV alone; a zero deviation is replaced by 1, as `StandardScaler`
+    does.
+
+    Parameters
+    ----------
+    frame : pandas.DataFrame
+        Feature table.
+    params : pandas.DataFrame
+        Output of `fit_scaler`.
+
+    Returns
+    -------
+    pandas.DataFrame
+        One `<feature>_z` column per feature, in standard deviations.
     """
     scaled = {}
     for _, row in params.iterrows():
@@ -426,7 +585,23 @@ def apply_scaler(frame: pd.DataFrame, params: pd.DataFrame) -> pd.DataFrame:
 
 def fit_clip_limits(scaled: pd.DataFrame, train_mask: pd.Series,
                     percentiles: tuple[float, float] = CLIP_PERCENTILES) -> pd.DataFrame:
-    """The TRAINING percentile range used both for the drift check and clipping."""
+    """The training percentile range used for the drift check and for clipping.
+
+    Parameters
+    ----------
+    scaled : pandas.DataFrame
+        Standardised features.
+    train_mask : pandas.Series of bool
+        Training rows.
+    percentiles : tuple of float
+        Lower and upper percentile.
+
+    Returns
+    -------
+    pandas.DataFrame
+        `feature`, `lower`, `upper` (standard deviations), `percentile_low`,
+        `percentile_high`.
+    """
     low, high = percentiles
     train = scaled.loc[train_mask]
     return pd.DataFrame({
@@ -440,12 +615,26 @@ def fit_clip_limits(scaled: pd.DataFrame, train_mask: pd.Series,
 
 def drift_report(scaled: pd.DataFrame, splits: pd.Series, limits: pd.DataFrame,
                  threshold: float = DRIFT_FLAG_PCT) -> pd.DataFrame:
-    """Share of validation and test values outside the training range.
+    """Share of each period's values outside the training range.
 
-    A feature whose later values often sit outside the range the model was
-    trained on has *drifted*: the model would be extrapolating. This is the
-    honest way to find that out before stage 4, rather than after.
-    `flagged` marks anything above `threshold` percent.
+    A feature often outside the range it was trained on has drifted: the model
+    would be extrapolating there.
+
+    Parameters
+    ----------
+    scaled : pandas.DataFrame
+        Standardised features.
+    splits : pandas.Series
+        Split label of each week.
+    limits : pandas.DataFrame
+        Output of `fit_clip_limits`.
+    threshold : float
+        Flag level, in percent.
+
+    Returns
+    -------
+    pandas.DataFrame
+        `feature`, `pct_outside_<split>` for every split (percent), `flagged`.
     """
     rows = []
     for _, limit in limits.iterrows():
@@ -467,13 +656,23 @@ def apply_clipping(scaled: pd.DataFrame, limits: pd.DataFrame
                    ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Clip each standardised feature to its training range.
 
-    Without this, a linear model meeting a value far outside anything it was
-    trained on produces an absurd forecast. Clipping caps the input instead, so
-    an extreme week is treated as "extreme" rather than as a number the model
-    has never seen. The targets are never clipped.
+    A linear model meeting an unprecedented value would give an absurd forecast;
+    clipping treats an extreme week as "extreme" instead. Targets are never
+    clipped.
 
-    Returns the clipped frame and a count of how many values were clipped in
-    each split.
+    Parameters
+    ----------
+    scaled : pandas.DataFrame
+        Standardised features.
+    limits : pandas.DataFrame
+        Output of `fit_clip_limits`.
+
+    Returns
+    -------
+    clipped : pandas.DataFrame
+        Clipped features, standard deviations.
+    counts : pandas.DataFrame
+        Values clipped low, high and in total, per feature.
     """
     clipped = scaled.copy()
     counts = []
@@ -481,6 +680,7 @@ def apply_clipping(scaled: pd.DataFrame, limits: pd.DataFrame
         name = limit["feature"]
         below = scaled[name] < limit["lower"]
         above = scaled[name] > limit["upper"]
+        # limits come from training rows only, so clipping uses no later information
         clipped[name] = scaled[name].clip(limit["lower"], limit["upper"])
         counts.append({"feature": name, "n_clipped_low": int(below.sum()),
                        "n_clipped_high": int(above.sum()),
@@ -490,7 +690,18 @@ def apply_clipping(scaled: pd.DataFrame, limits: pd.DataFrame
 
 def clipped_counts_by_split(scaled: pd.DataFrame, limits: pd.DataFrame,
                             splits: pd.Series) -> pd.DataFrame:
-    """How many values each feature had clipped, split by split."""
+    """How many values of each feature were clipped, split by split.
+
+    Parameters
+    ----------
+    scaled, limits, splits
+        As in `drift_report`.
+
+    Returns
+    -------
+    pandas.DataFrame
+        `feature` and `n_clipped_<split>` for every split.
+    """
     rows = []
     for _, limit in limits.iterrows():
         name = limit["feature"]
@@ -509,20 +720,31 @@ def clipped_counts_by_split(scaled: pd.DataFrame, limits: pd.DataFrame,
 def fit_pca(clipped: pd.DataFrame, train_mask: pd.Series,
             target: float = PCA_VARIANCE_TARGET,
             oil_features: list[str] | None = None):
-    """Lecture 11: fit PCA on the TRAINING rows of the 12 oil-market features.
+    """Lecture 11: PCA on the TRAINING rows of the oil-market features.
 
-    Uses `sklearn.decomposition.PCA`. The loadings are `components_`, the
-    eigenvectors of the training covariance matrix, and the variance shares are
-    `explained_variance_ratio_`; no eigen-decomposition is written by hand.
+    `sklearn.decomposition.PCA`: loadings are `components_` (eigenvectors of the
+    training covariance matrix), variance shares `explained_variance_ratio_`.
+    Only the oil features go in, so `full_pca` still isolates the EIA data.
 
-    The 12 features overlap a great deal — three stock surprises move together,
-    and so do the three deviations — so a handful of components carries most of
-    the information. Only the oil features go in: the HAR inputs and the expiry
-    flag are kept as they are, so the comparison in stage 4 still isolates the
-    EIA data.
+    Parameters
+    ----------
+    clipped : pandas.DataFrame
+        Standardised, clipped features.
+    train_mask : pandas.Series of bool
+        Training rows.
+    target : float
+        Share of variance to reach.
+    oil_features : list of str, optional
+        Features to include; default `OIL_FEATURES`.
 
-    Returns the fitted PCA, the number of components reaching `target`, and the
-    number reaching 90%.
+    Returns
+    -------
+    model : sklearn.decomposition.PCA
+        Fitted PCA.
+    n_target, n_90 : int
+        Components reaching `target` and reaching 90%.
+    columns : list of str
+        The `_z` columns used.
     """
     from sklearn.decomposition import PCA
 
@@ -537,7 +759,24 @@ def fit_pca(clipped: pd.DataFrame, train_mask: pd.Series,
 
 def pca_scores(model, clipped: pd.DataFrame, columns: list[str],
                n_components: int) -> pd.DataFrame:
-    """The component scores pc1..pck for every week."""
+    """The component scores pc1..pck for every week.
+
+    Parameters
+    ----------
+    model : sklearn.decomposition.PCA
+        Fitted PCA.
+    clipped : pandas.DataFrame
+        Standardised, clipped features.
+    columns : list of str
+        Columns the PCA was fitted on.
+    n_components : int
+        Components kept.
+
+    Returns
+    -------
+    pandas.DataFrame
+        `pc1`..`pck`, indexed by week.
+    """
     scores = model.transform(clipped[columns])[:, :n_components]
     return pd.DataFrame(
         scores, index=clipped.index,
@@ -545,7 +784,23 @@ def pca_scores(model, clipped: pd.DataFrame, columns: list[str],
 
 
 def pca_loadings(model, columns: list[str], n_components: int) -> pd.DataFrame:
-    """The loadings, i.e. how each feature contributes to each component."""
+    """The loadings: how each feature contributes to each kept component.
+
+    Parameters
+    ----------
+    model : sklearn.decomposition.PCA
+        Fitted PCA.
+    columns : list of str
+        Columns the PCA was fitted on.
+    n_components : int
+        Components kept.
+
+    Returns
+    -------
+    pandas.DataFrame
+        Index `feature`; columns `pc1`..`pck` (entries of unit-length
+        eigenvectors).
+    """
     loadings = pd.DataFrame(
         model.components_[:n_components].T,
         index=[c.removesuffix("_z") for c in columns],
@@ -554,7 +809,18 @@ def pca_loadings(model, columns: list[str], n_components: int) -> pd.DataFrame:
 
 
 def pca_variance_table(model) -> pd.DataFrame:
-    """Variance explained by each component, and cumulatively."""
+    """Variance explained by each component, and cumulatively.
+
+    Parameters
+    ----------
+    model : sklearn.decomposition.PCA
+        Fitted PCA.
+
+    Returns
+    -------
+    pandas.DataFrame
+        `component`, `explained_variance_pct`, `cumulative_pct` (percent).
+    """
     ratio = model.explained_variance_ratio_
     return pd.DataFrame({
         "component": [f"pc{i}" for i in range(1, len(ratio) + 1)],
@@ -564,10 +830,19 @@ def pca_variance_table(model) -> pd.DataFrame:
 
 
 def name_components(loadings: pd.DataFrame, n_top: int = 3) -> pd.DataFrame:
-    """Suggest an economic reading of each component from its largest loadings.
+    """List each component's largest loadings, as a basis for naming it.
 
-    Only a suggestion: the paper should state the name and the loadings that
-    justify it, so a reader can disagree.
+    Parameters
+    ----------
+    loadings : pandas.DataFrame
+        Output of `pca_loadings`.
+    n_top : int
+        Loadings to show per component.
+
+    Returns
+    -------
+    pandas.DataFrame
+        `component`, `top_loadings`.
     """
     rows = []
     for component in loadings.columns:
@@ -588,8 +863,24 @@ def regime_inputs(frame: pd.DataFrame, train_mask: pd.Series,
                   ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Standardise the mixture's inputs with TRAINING statistics.
 
-    The inputs are week t's own past volatility (`har_w`) and weekly return
-    (`wti_ret_w`), so a regime label uses nothing beyond Friday t.
+    The inputs are week t's own past volatility and weekly return, so a regime
+    label uses nothing beyond Friday t.
+
+    Parameters
+    ----------
+    frame : pandas.DataFrame
+        Feature table.
+    train_mask : pandas.Series of bool
+        Training rows.
+    columns : list of str, optional
+        Inputs; default `REGIME_INPUTS`.
+
+    Returns
+    -------
+    scaled : pandas.DataFrame
+        `<input>_z` columns, standard deviations.
+    params : pandas.DataFrame
+        The scaler parameters.
     """
     columns = REGIME_INPUTS if columns is None else columns
     scaler, params = fit_standard_scaler(frame, train_mask, columns=columns)
@@ -601,17 +892,29 @@ def regime_inputs(frame: pd.DataFrame, train_mask: pd.Series,
 def regime_bic_table(scaled: pd.DataFrame, train_mask: pd.Series,
                      k_values: tuple[int, ...] = REGIME_K_VALUES,
                      margin: float = REGIME_BIC_MARGIN) -> tuple[pd.DataFrame, int]:
-    """Lecture 12: fit the EM mixture for each K on TRAINING rows, choose K by BIC.
+    """Lecture 12: fit the EM mixture for each K on TRAINING rows and report BIC.
 
-    Uses `sklearn.mixture.GaussianMixture`, which is fitted by the
-    expectation-maximisation algorithm of the lecture, and its `.bic()`.
-    scikit-learn reports BIC as -2 x the lecture's criterion, so **lower is
-    better** here where the lecture maximises.
+    `sklearn.mixture.GaussianMixture` is fitted by expectation-maximisation.
+    Its `.bic()` is -2 times the lecture's criterion `L - (p/2) log n`, so lower
+    is better here.
 
-    BIC trades fit against the number of parameters. A difference of more than
-    10 is "very strong" evidence for the better model (Kass & Raftery, 1995), so
-    the rule is to take the **smallest** K whose BIC is within 10 points of the
-    best: a more complicated model has to earn its extra regimes.
+    Parameters
+    ----------
+    scaled : pandas.DataFrame
+        Standardised inputs.
+    train_mask : pandas.Series of bool
+        Training rows.
+    k_values : tuple of int
+        Candidate numbers of regimes.
+    margin : float
+        BIC margin for the BIC-only choice.
+
+    Returns
+    -------
+    table : pandas.DataFrame
+        `k`, `bic`, `aic`, `converged`, `bic_minus_best`.
+    chosen : int
+        Smallest K within `margin` of the best BIC (reported, not used alone).
     """
     from sklearn.mixture import GaussianMixture
 
@@ -634,12 +937,28 @@ def regime_bic_table(scaled: pd.DataFrame, train_mask: pd.Series,
 
 def fit_regimes(scaled: pd.DataFrame, train_mask: pd.Series, n_regimes: int,
                 random_state: int = RANDOM_STATE):
-    """Lecture 12: fit the chosen EM mixture on TRAINING rows, ordered by calmness.
+    """Lecture 12: fit a K-regime mixture on TRAINING rows, ordered by calmness.
 
-    The mixture labels components in an arbitrary order, which would make
-    "regime 1" mean different things from one run to the next. They are
-    therefore re-ordered by their mean standardised `har_w`, so regime 0 is
-    always the calmest. Returns the model and the ordering.
+    Components come out in arbitrary order, so they are renumbered by mean
+    standardised `har_w`: regime 0 is always the calmest.
+
+    Parameters
+    ----------
+    scaled : pandas.DataFrame
+        Standardised inputs; column 0 is `har_w`.
+    train_mask : pandas.Series of bool
+        Training rows.
+    n_regimes : int
+        K.
+    random_state : int
+        Seed.
+
+    Returns
+    -------
+    model : sklearn.mixture.GaussianMixture
+        Fitted mixture.
+    order : numpy.ndarray
+        Component order from calmest to most turbulent.
     """
     from sklearn.mixture import GaussianMixture
 
@@ -655,8 +974,21 @@ def fit_regimes(scaled: pd.DataFrame, train_mask: pd.Series, n_regimes: int,
 def regime_labels(model, order: np.ndarray, scaled: pd.DataFrame) -> pd.DataFrame:
     """Regime probabilities and the most likely regime, for every week.
 
-    Lecture 12: `predict_proba` gives the responsibilities of the EM algorithm,
-    that is the probability that each week belongs to each regime.
+    Lecture 12: `predict_proba` gives the EM responsibilities.
+
+    Parameters
+    ----------
+    model : sklearn.mixture.GaussianMixture
+        Fitted mixture.
+    order : numpy.ndarray
+        Component order from calmest to most turbulent, from `fit_regimes`.
+    scaled : pandas.DataFrame
+        Standardised inputs.
+
+    Returns
+    -------
+    pandas.DataFrame
+        `regime_p0`..`regime_p<K-1>` (probabilities) and `regime` (0 = calmest).
     """
     probabilities = model.predict_proba(scaled.to_numpy())[:, order]
     columns = {f"regime_p{i}": probabilities[:, i] for i in range(probabilities.shape[1])}
@@ -667,12 +999,23 @@ def regime_labels(model, order: np.ndarray, scaled: pd.DataFrame) -> pd.DataFram
 
 def regime_stability(scaled: pd.DataFrame, train_mask: pd.Series, n_regimes: int,
                      seeds: tuple[int, ...] = STABILITY_SEEDS) -> dict:
-    """Share of training weeks that get the same regime under every seed.
+    """Share of training weeks given the same regime by every seed, for one K.
 
-    A mixture is fitted by a search that can land in different places. If the
-    labels move when the seed changes, the regimes are not a real feature of the
-    data and should not be used. Each fit is re-ordered by calmness first, so the
-    comparison is fair.
+    Parameters
+    ----------
+    scaled : pandas.DataFrame
+        Standardised inputs.
+    train_mask : pandas.Series of bool
+        Training rows.
+    n_regimes : int
+        K.
+    seeds : tuple of int
+        Seeds to compare.
+
+    Returns
+    -------
+    dict
+        `n_seeds`, `n_train_weeks`, `share_same_label`, `n_disagreeing_weeks`.
     """
     label_sets = []
     for seed in seeds:
@@ -690,14 +1033,28 @@ def regime_stability(scaled: pd.DataFrame, train_mask: pd.Series, n_regimes: int
 def regime_stability_table(scaled: pd.DataFrame, train_mask: pd.Series,
                            k_values: tuple[int, ...] = REGIME_K_VALUES,
                            seeds: tuple[int, ...] = STABILITY_SEEDS) -> pd.DataFrame:
-    """Stability of every candidate K, not only the chosen one.
+    """Stability of every candidate K across seeds.
 
-    `share_same_label` is the share of training weeks given the same regime
-    number by all seeds. `mean_ari` is the adjusted Rand index against the first
-    seed, which ignores how the regimes are numbered and so separates a genuine
-    disagreement about which weeks belong together from a mere relabelling.
-    Both near 1 mean the regimes are a real feature of the data; `stable` marks a
-    K whose agreement reaches `REGIME_STABILITY_MIN`.
+    `share_same_label` is the share of training weeks given the same regime by all
+    seeds; `mean_ari` is the adjusted Rand index against the first seed, which
+    ignores how regimes are numbered.
+
+    Parameters
+    ----------
+    scaled : pandas.DataFrame
+        Standardised inputs.
+    train_mask : pandas.Series of bool
+        Training rows.
+    k_values : tuple of int
+        Candidate numbers of regimes.
+    seeds : tuple of int
+        Seeds to compare.
+
+    Returns
+    -------
+    pandas.DataFrame
+        `k`, `share_same_label`, `mean_ari`, `stable` (reaches
+        `REGIME_STABILITY_MIN`).
     """
     from sklearn.metrics import adjusted_rand_score
 
@@ -718,13 +1075,69 @@ def regime_stability_table(scaled: pd.DataFrame, train_mask: pd.Series,
     return pd.DataFrame(rows)
 
 
+def choose_regime_count(bic_table: pd.DataFrame, stability_table: pd.DataFrame,
+                        margin: float = REGIME_BIC_MARGIN) -> tuple[pd.DataFrame, int]:
+    """Pick K: stability first, then the smallest K near the best BIC.
+
+    BIC alone kept improving up to the largest K tried, but a K whose labels move
+    with the seed describes nothing real. Only stable K are eligible; among them
+    the smallest within `margin` BIC points of the best eligible BIC is taken
+    (Kass & Raftery, 1995).
+
+    Parameters
+    ----------
+    bic_table : pandas.DataFrame
+        Output of `regime_bic_table`.
+    stability_table : pandas.DataFrame
+        Output of `regime_stability_table`.
+    margin : float
+        BIC margin.
+
+    Returns
+    -------
+    table : pandas.DataFrame
+        One row per K with BIC, stability, `bic_minus_best_stable`, `chosen`.
+    k : int
+        The chosen number of regimes.
+
+    Raises
+    ------
+    ValueError
+        If no K passes the stability check.
+    """
+    table = bic_table.merge(stability_table, on="k")
+    eligible = table[table["stable"]]
+    if eligible.empty:
+        raise ValueError("no number of regimes passes the stability check")
+    best = eligible["bic"].min()
+    table["bic_minus_best_stable"] = (table["bic"] - best).round(2)
+    near_best = eligible[eligible["bic"] - best <= margin]
+    chosen = int(near_best["k"].min())
+    table["chosen"] = table["k"] == chosen
+    return table, chosen
+
+
 def regime_summary(frame: pd.DataFrame, splits: pd.Series,
                    train_mask: pd.Series) -> pd.DataFrame:
     """Weeks per regime in each split, and next-week volatility on TRAINING rows.
 
-    The average target is shown for training rows only: looking at how the
-    target behaves by regime in the validation or test years would be exactly
-    the kind of peeking stage 3 must not do.
+    The target is summarised on training rows only: looking at it by regime in
+    later years would be peeking.
+
+    Parameters
+    ----------
+    frame : pandas.DataFrame
+        Feature table with a `regime` column.
+    splits : pandas.Series
+        Split label of each week.
+    train_mask : pandas.Series of bool
+        Training rows.
+
+    Returns
+    -------
+    pandas.DataFrame
+        One row per regime: `n_<split>` counts, and training means of `har_w`,
+        the target (log scale) and annualised volatility (percent).
     """
     rows = []
     for regime in sorted(frame["regime"].unique()):
@@ -746,7 +1159,23 @@ def regime_summary(frame: pd.DataFrame, splits: pd.Series,
 # ---------------------------------------------------------------------------
 
 def read_panel(path=None) -> pd.DataFrame:
-    """The stage 2 weekly panel, read from data/processed/weekly_panel.csv."""
+    """The weekly panel written by `02_prepare_data`.
+
+    Parameters
+    ----------
+    path : path-like, optional
+        Default `config.WEEKLY_PANEL_PATH`.
+
+    Returns
+    -------
+    pandas.DataFrame
+        The panel, indexed by week-ending Friday.
+
+    Raises
+    ------
+    FileNotFoundError
+        If the panel has not been written yet.
+    """
     from .config import WEEKLY_PANEL_PATH
 
     path = WEEKLY_PANEL_PATH if path is None else path
@@ -760,33 +1189,40 @@ def read_panel(path=None) -> pd.DataFrame:
 def build_features(extra_lag_weeks: int = 0, panel: pd.DataFrame | None = None,
                    n_regimes: int | None = None, sample_start: str | None = None,
                    exclude_features: list[str] | None = None) -> dict:
-    """Build the whole stage 3 table, and everything fitted along the way.
+    """Build the whole feature table, and everything fitted along the way.
 
-    `sample_start` starts the sample later than the data would allow, and
-    `exclude_features` leaves oil features out. Both are for the stage 4
-    robustness checks: a variant with a different sample or a shorter feature
-    list refits the scaler, the clipping limits, the PCA and the mixture on *its
-    own* training rows, because reusing the main run's would mix two samples.
-    The function only returns the table; it never writes features.csv.
+    Parameters
+    ----------
+    extra_lag_weeks : int
+        Delays the EIA data by whole weeks. 0 is the real timing (week t sees the
+        EIA week ending t-7); 1 is a robustness check (t-14).
+    panel : pandas.DataFrame, optional
+        Weekly panel; default read from disk.
+    n_regimes : int, optional
+        Overrides K. Left as None, `choose_regime_count` decides: only K stable
+        across seeds are eligible, then the smallest near the best BIC.
+    sample_start : str, optional
+        Starts the sample later than the data allow.
+    exclude_features : list of str, optional
+        Oil features to leave out. A variant with a different sample or feature
+        list refits the scaler, clipping, PCA and mixture on its own training
+        rows. The function returns the table and never writes `features.csv`.
 
-    `n_regimes` overrides the number of regimes. Left as None, the BIC rule of
-    `regime_bic_table` decides. The override exists because the BIC rule and the
-    stability check can disagree: BIC keeps improving with more regimes, while a
-    K whose labels move when the random seed changes is not describing anything
-    real. `regime_stability_table` reports both so the choice can be made on
-    the evidence, and the result records which rule was used.
+    Returns
+    -------
+    dict
+        `features` (the table: targets, raw and `_z` features, PCA scores, regime
+        probabilities and labels, `split`, `eia_week`), `sample_start`,
+        `dropped_rows`, `splits`, and every fitted object and diagnostic table
+        (scaler, clip limits, drift, PCA, regime BIC, stability and selection).
 
-    `extra_lag_weeks` delays the EIA data by whole weeks. The default 0 is the
-    real timing: week t sees the EIA week ending t-7, published on the Wednesday
-    inside week t. Stage 4 calls this with `extra_lag_weeks=1` as a robustness
-    check, so week t sees only the EIA week ending t-14 — if the results survive
-    that, they do not depend on the exact release day.
-
-    Returns a dict holding the features table and every object fitted on the
-    training rows (scaler, clipping limits, PCA, mixture) plus the diagnostic
-    tables the notebook prints.
+    Raises
+    ------
+    RuntimeError
+        If no week has a complete set of features.
     """
     panel = read_panel() if panel is None else panel
+    # 6 days is the real release lag; each extra week shifts it by 7 days
     lag_days = EIA_RELEASE_LAG_DAYS + DAYS_PER_CALENDAR_WEEK * extra_lag_weeks
 
     excluded = set(exclude_features or ())
@@ -855,7 +1291,8 @@ def build_features(extra_lag_weeks: int = 0, panel: pd.DataFrame | None = None,
     regime_scaled, regime_scaler = regime_inputs(frame, train_mask)
     bic_table, k_by_bic = regime_bic_table(regime_scaled, train_mask)
     stability_table = regime_stability_table(regime_scaled, train_mask)
-    chosen_k = k_by_bic if n_regimes is None else int(n_regimes)
+    selection, k_by_rule = choose_regime_count(bic_table, stability_table)
+    chosen_k = k_by_rule if n_regimes is None else int(n_regimes)
     mixture, order = fit_regimes(regime_scaled, train_mask, chosen_k)
     regimes = regime_labels(mixture, order, regime_scaled)
 
@@ -883,9 +1320,11 @@ def build_features(extra_lag_weeks: int = 0, panel: pd.DataFrame | None = None,
         "regime_scaler": regime_scaler,
         "regime_bic": bic_table,
         "regime_stability_table": stability_table,
+        "regime_selection": selection,
         "n_regimes": chosen_k,
         "n_regimes_by_bic": k_by_bic,
-        "n_regimes_rule": "BIC" if n_regimes is None else "set by hand",
+        "n_regimes_rule": ("stability, then BIC" if n_regimes is None
+                           else "set by hand"),
         "regime_summary": summary,
         "regime_stability": stability,
         "extra_lag_weeks": extra_lag_weeks,
