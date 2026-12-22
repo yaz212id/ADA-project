@@ -1,28 +1,13 @@
-# Every package imported by src/, the notebooks or run_all.py, and nothing else.
-
-# Stage 1 (obtain the data)
-pandas>=2.0
-numpy>=1.24
-requests>=2.28        # EIA API v2 and the .xls downloads
-python-dotenv>=1.0    # reads the EIA API key from .env (never committed)
-xlrd>=2.0             # reads EIA's .xls files
-
-# Running the notebooks
-jupyter>=1.0
-nbformat>=5.9         # run_all.py reads and writes the notebooks
-nbclient>=0.9         # run_all.py executes each one in a fresh kernel
-
-# Stage 2 (clean the data, build the weekly panel)
-matplotlib>=3.7       # inline checks in the notebooks; figures in stage 6
-statsmodels>=0.14     # Mincer-Zarnowitz regressions in src/evaluation.py
-
-# Stage 3 (features, PCA, regimes)
-scikit-learn>=1.3     # StandardScaler (L6), PCA (L11), GaussianMixture (L12)
-
-# Stage 4 (forecasting and evaluation)
-arch>=6.0             # GARCH(1,1) benchmark
-scipy>=1.10           # the normal distribution for the Diebold-Mariano p-value
-tensorflow>=2.16      # the LSTM (Lectures 7-8), via tf.keras
-
-# Stage 7 (figures and tables)
-jinja2>=3.1           # DataFrame.to_latex, for the .tex tables used in Overleaf
+# Exact versions: the results in results/ were produced with these (Python 3.13.9).
+numpy==2.5.5            # arrays
+pandas==3.1.2           # tables and dates
+scipy==1.18.1           # normal distribution and digamma in the tests
+scikit-learn==1.10.0    # scaling, PCA, Gaussian mixture, Lasso, random forest
+statsmodels==0.15.0     # HAR-X and Mincer-Zarnowitz with Newey-West errors
+arch==9.0.0             # GARCH(1,1) benchmark
+tensorflow==2.22.0      # the LSTM, through tf.keras
+keras==3.16.0           # the Keras version TensorFlow uses for the LSTM
+matplotlib==3.11.2      # figures
+requests==2.34.2        # EIA API and .xls downloads
+xlrd==2.0.2             # lets pandas read EIA's .xls files
+jupyter==1.1.1          # opens and runs report.ipynb

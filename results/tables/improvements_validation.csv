@@ -1,0 +1,10 @@
+variant,description,family,against,n_weeks,qlike,base_qlike,pct_vs_base,dm_p_one_sided,beats_base,rule_met,adopted
+a,"all 12 oil features, rolling scores",Lasso,Lasso / base,209,0.3382339194982319,0.3286924371898349,2.9028603122031704,0.8843653824806421,False,False,False
+b,"core: 3 oil features, rolling scores",Lasso,Lasso / base,209,0.3303623526496252,0.3286924371898349,0.5080480323999215,0.6935879719158975,False,False,False
+a,"all 12 oil features, rolling scores",RandomForest,RandomForest / base,209,0.3263571007000479,0.31688936238093274,2.9877109941399693,0.82944661954414,False,False,False
+b,"core: 3 oil features, rolling scores",RandomForest,RandomForest / base,209,0.32103448788843847,0.31688936238093274,1.308067104670707,0.687697432875318,False,False,False
+c-full,"4-week horizon, full",Lasso,"Lasso / base, 4-week horizon",206,0.20119994551687853,0.19428803650397777,3.5575577051854435,0.8472685869600076,False,False,False
+c-core,"4-week horizon, core",Lasso,"Lasso / base, 4-week horizon",206,0.19760380953276035,0.19428803650397777,1.7066274838361872,0.7869848823810031,False,False,False
+c-full,"4-week horizon, full",RandomForest,"RandomForest / base, 4-week horizon",206,0.24786767553920858,0.20285278799529818,22.19091390794874,0.9973728960059083,False,False,False
+c-core,"4-week horizon, core",RandomForest,"RandomForest / base, 4-week horizon",206,0.2125830945546677,0.20285278799529818,4.796732968538264,0.7603862273530985,False,False,False
+d,"equal-weight average of HAR, GARCH and RandomForest / base",average,HAR / har,209,0.31852066984402244,0.3277917781337517,-2.828352908213061,0.023301579440873882,True,False,False

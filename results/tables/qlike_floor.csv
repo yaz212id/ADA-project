@@ -1,0 +1,2 @@
+period,n_daily_returns,floor_qlike,har_qlike,best_model,best_qlike,floor_share_of_har_pct
+validation,5,0.21313409122891191,0.3277917781337517,RandomForest / base,0.31688936238093274,65.02118278938191

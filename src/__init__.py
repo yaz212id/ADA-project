@@ -1,5 +1,1 @@
-"""Shared code for the oil-volatility project (imported by the notebooks).
-
-Written with the help of Claude (Anthropic), which was asked to organise the
-reusable code of the project into these modules (declared in the paper appendix).
-"""
+"""The code of the oil-volatility project: four modules, run step by step by `main.py`."""

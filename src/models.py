@@ -1,143 +1,105 @@
-"""Walk-forward forecasts of next week's volatility.
+"""Forecast next week's variance walk-forward with every model, tuned on validation only.
 
-Used by `notebooks/03_analysis.ipynb`.
-
-Every model is estimated the same way, so a comparison is about the model and
-not about how it was fitted:
-
-* an **expanding window**, re-estimated once per calendar year;
-* for year Y the origin is the first Friday of Y, and row t may be used for
-  training only if `t + 7 days <= origin`, so its target week has ended. The
-  7-day gap matters: the last row of year Y-1 has a target week that ends
-  inside year Y;
-* every week of year Y is predicted with that year's model.
-
-Nothing fitted in `02_prepare_data` (scaler, clipping, PCA, regimes) is
-refitted here.
-
-Order in which the pipeline uses the functions:
-
-1. `walk_forward` with `year_origin`, `training_mask`, `check_training_rows`;
-2. the fit functions: `fit_predict_ols` (OLS, Lecture 4; with the HAR inputs
-   it is the HAR benchmark), `make_lasso` (Lecture 4), `make_random_forest` (bagged trees, Lecture 6), `make_lstm`
-   (Lectures 7-8, with `make_sequences` and `build_lstm`);
-3. `residual_variance` for each model's `s2`, then `assemble_forecasts`;
-4. `garch_yearly_forecasts` (GARCH benchmark) and `harx_insample` (in-sample
-   economic test);
-5. `allowed_periods`, `validation_qlike`, `tune` and `best_candidate` for the
-   period gates and the validation tuning.
-
-HAR and GARCH are benchmarks from the volatility literature, not course
-methods, and Newey-West standard errors come from econometrics; the machine-
-learning contribution is the Lasso, the random forest and the LSTM.
-
-References
-----------
-Bollerslev (1986), Journal of Econometrics 31(3), 307-327 (GARCH).
-Corsi (2009), Journal of Financial Econometrics 7(2), 174-196 (HAR).
-Newey & West (1987), Econometrica 55(3), 703-708.
-
-Written with the help of Claude (Anthropic), which was asked to produce the
-walk-forward scheme, the benchmark models (HAR, GARCH), the Lasso, random
-forest and LSTM forecasts and the tuning code for this project (declared in
-the paper appendix).
+Step 3 uses this module. Every model is refitted once per calendar year on an expanding
+window: for year Y the origin is the first Friday of Y, and a row trains a model only once
+its target week has ended. The models are HAR and GARCH(1,1) (the benchmarks), the Lasso,
+the random forest, their hybrids with the GARCH forecast, and an LSTM. Step 4 calls the fit
+functions again only for the improvement and robustness variants.
 """
 from __future__ import annotations
+
+import os
+import time
+import warnings
+from functools import partial
 
 import numpy as np
 import pandas as pd
 
-from .config import (DAYS_PER_CALENDAR_WEEK, DAYS_PER_WEEK, GARCH_DIST,
-                     GARCH_MEAN, GARCH_P, GARCH_Q, GARCH_RETURN_SCALE,
-                     GARCH_START, NEWEY_WEST_LAGS, RANDOM_STATE,
-                     RF_N_ESTIMATORS, period_years)
-from .evaluation import to_variance
+from . import features as ft
+from .config import (ADOPTED_FEATURE_SETS, AMENDMENT_PATH, ANALYSIS_PLAN_PATH,
+                     DAILY_RETURNS_PATH, DAYS_PER_CALENDAR_WEEK, DAYS_PER_WEEK,
+                     FEATURES_PATH, FORECASTS_LINEAR_PATH, FORECASTS_LSTM_PATH,
+                     FORECASTS_RF_PATH, GARCH_DIST, GARCH_MEAN, GARCH_P, GARCH_Q,
+                     GARCH_RETURN_SCALE, GARCH_START, HARX_INSAMPLE_PATH, LASSO_ALPHAS,
+                     LSTM_BATCH_SIZE, LSTM_DROPOUT, LSTM_HOLDOUT_SHARE, LSTM_L2,
+                     LSTM_LEARNING_RATE, LSTM_LOOK_BACK, LSTM_MAX_EPOCHS, LSTM_N_SEEDS,
+                     LSTM_PATIENCE, LSTM_UNITS, NEWEY_WEST_LAGS, RANDOM_STATE,
+                     RF_MAX_DEPTH, RF_MAX_FEATURES, RF_MIN_SAMPLES_LEAF, RF_N_ESTIMATORS,
+                     ROOT, RUN_FINAL, RUN_TEST, SPLIT_NAMES, TRAIN_END,
+                     TUNING_VALIDATION_PATH, VALID_END, feature_sets, period_years)
+from .data_loader import require, save_csv
+
+# keep TensorFlow's start-up notes out of the output (set before it is first imported)
+os.environ["TF_CPP_MIN_LOG_LEVEL"] = "3"
+# scikit-learn raises this once per tree from inside RandomForestRegressor's own parallel
+# code; it is about how sklearn calls joblib, not about the fit
+warnings.filterwarnings("ignore", message=".*sklearn.utils.parallel.delayed.*")
+
+
+# ---- 1. Inputs and the analysis plan ----
+
+def load_inputs() -> dict:
+    """The feature table, the daily WTI returns, the allowed periods and the feature sets."""
+    features = pd.read_csv(require(FEATURES_PATH, 2), parse_dates=["date", "eia_week"],
+                           index_col="date")
+    daily_returns = pd.read_csv(require(DAILY_RETURNS_PATH, 2), parse_dates=["date"],
+                                index_col="date")["wti_ret"]
+    # step 2 decided how many components reach the variance target; count them
+    n_pca = len([c for c in features.columns if c.startswith("pc") and c[2:].isdigit()])
+    return {"features": features, "daily_returns": daily_returns,
+            "periods": allowed_periods(RUN_TEST, RUN_FINAL),
+            "last_week": str(features.index.max().date()),
+            "n_pca": n_pca, "sets": feature_sets(n_pca)}
+
+
+def describe_inputs(data: dict) -> str:
+    """The periods this run may touch and the size of each feature set."""
+    sizes = ", ".join(f"{name} {len(columns)}" for name, columns in data["sets"].items())
+    return (f"periods this run may touch: {', '.join(data['periods'])}\n"
+            f"weeks {data['features'].index.min().date()} to {data['last_week']}; "
+            f"columns per feature set: {sizes}")
+
+
+def check_analysis_plan() -> str:
+    """The plan and its amendment must exist; they are only ever read."""
+    for path in (ANALYSIS_PLAN_PATH, AMENDMENT_PATH):
+        if not path.exists():
+            raise FileNotFoundError(f"{path.relative_to(ROOT)} is missing")
+    return "check passed: the analysis plan and its amendment are in results/"
+
+
+# ---- 2. The walk-forward scheme ----
 
 # The columns every forecast file carries, in this order.
 FORECAST_COLUMNS = ["variant", "market", "week", "split", "model", "feature_set",
                     "log_pred", "var_pred", "s2", "y", "y_var"]
 
 
-# ---------------------------------------------------------------------------
-# The walk-forward scheme
-# ---------------------------------------------------------------------------
-
 def year_origin(weeks: pd.DatetimeIndex, year: int) -> pd.Timestamp:
-    """The first week of a calendar year that the sample contains.
-
-    Parameters
-    ----------
-    weeks : pandas.DatetimeIndex
-        Week-ending Fridays of the sample.
-    year : int
-        Calendar year.
-
-    Returns
-    -------
-    pandas.Timestamp
-        The origin of that year's refit.
-
-    Raises
-    ------
-    ValueError
-        If the sample has no week in that year.
-    """
+    """The first week of a calendar year that the sample contains."""
     in_year = weeks[weeks.year == year]
     if len(in_year) == 0:
         raise ValueError(f"the sample has no week in {year}")
     return in_year.min()
 
 
-def training_mask(weeks: pd.DatetimeIndex, origin: pd.Timestamp) -> np.ndarray:
-    """Rows whose target week has already ended by the origin.
-
-    Row t predicts week t+1, which ends at `t + 7 days`; requiring that date to be
-    on or before the origin stops a model being trained on an unseen target.
-
-    Parameters
-    ----------
-    weeks : pandas.DatetimeIndex
-        Week-ending Fridays.
-    origin : pandas.Timestamp
-        First Friday of the forecast year.
-
-    Returns
-    -------
-    numpy.ndarray of bool
-        True for rows that may be used for training.
-    """
-    # +7 days: row t's target week t+1 must have ended by the origin
-    return (weeks + pd.Timedelta(days=DAYS_PER_CALENDAR_WEEK)) <= origin
+def training_mask(weeks: pd.DatetimeIndex, origin: pd.Timestamp,
+                  horizon_weeks: int = 1) -> np.ndarray:
+    """Rows whose whole target has already ended by the origin."""
+    # +7 days per target week: row t's target weeks t+1..t+h must have ended by the origin
+    return (weeks + pd.Timedelta(days=DAYS_PER_CALENDAR_WEEK * horizon_weeks)) <= origin
 
 
 def check_training_rows(weeks: pd.DatetimeIndex, train_mask: np.ndarray,
-                        origin: pd.Timestamp, year: int) -> None:
-    """Raise if any training row could have seen the forecast year.
-
-    Parameters
-    ----------
-    weeks : pandas.DatetimeIndex
-        Week-ending Fridays.
-    train_mask : numpy.ndarray of bool
-        Output of `training_mask`.
-    origin : pandas.Timestamp
-        First Friday of the forecast year.
-    year : int
-        Forecast year.
-
-    Raises
-    ------
-    ValueError
-        If there are no training rows.
-    AssertionError
-        If the newest training target ends after the origin, or a training row
-        lies inside the forecast year.
-    """
+                        origin: pd.Timestamp, year: int, horizon_weeks: int = 1) -> None:
+    """Raise if any training row could have seen the forecast year."""
     train_weeks = weeks[train_mask]
     if len(train_weeks) == 0:
         raise ValueError(f"{year}: no training rows before {origin.date()}")
     # same +7-day rule as training_mask, checked again independently
-    latest_target_end = train_weeks.max() + pd.Timedelta(days=DAYS_PER_CALENDAR_WEEK)
+    latest_target_end = train_weeks.max() + pd.Timedelta(
+        days=DAYS_PER_CALENDAR_WEEK * horizon_weeks)
     if latest_target_end > origin:
         raise AssertionError(
             f"{year}: the last training row's target week ends "
@@ -147,35 +109,10 @@ def check_training_rows(weeks: pd.DatetimeIndex, train_mask: np.ndarray,
 
 
 def walk_forward(features: pd.DataFrame, period: str, columns: list[str],
-                 fit_predict, target: str = "y", last_week: str | None = None
-                 ) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Forecast every week of a period, refitting once per calendar year.
-
-    Parameters
-    ----------
-    features : pandas.DataFrame
-        Feature table indexed by week-ending Friday, with a `split` column.
-    period : str
-        "validation", "test" or "final".
-    columns : list of str
-        Model inputs (standardised features, PCA scores, flags).
-    fit_predict : callable
-        `fit_predict(train, predict, columns, target)` returning a dict with
-        `log_pred` (Series, log scale, indexed like `predict`) and `s2` (float,
-        log-scale error variance); other keys are kept as diagnostics.
-    target : str
-        Target column, log scale.
-    last_week : str, optional
-        Last week with a target; closes the open-ended final period.
-
-    Returns
-    -------
-    forecasts : pandas.DataFrame
-        Columns `week`, `log_pred` (log scale), `s2`.
-    diagnostics : pandas.DataFrame
-        One row per refit: year, origin, training rows and dates, `s2`, and any
-        extra keys from `fit_predict`.
-    """
+                 fit_predict, target: str = "y", last_week: str | None = None,
+                 horizon_weeks: int = 1) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Forecast every week of a period, refitting once per calendar year."""
+    # last_week: the last week with a target; horizon_weeks: the weeks the target spans
     weeks = pd.DatetimeIndex(features.index)
     last_week = str(weeks.max().date()) if last_week is None else last_week
 
@@ -184,8 +121,8 @@ def walk_forward(features: pd.DataFrame, period: str, columns: list[str],
         if not (weeks.year == year).any():
             continue
         origin = year_origin(weeks, year)
-        train_mask = training_mask(weeks, origin)
-        check_training_rows(weeks, train_mask, origin, year)
+        train_mask = training_mask(weeks, origin, horizon_weeks)
+        check_training_rows(weeks, train_mask, origin, year, horizon_weeks)
 
         train = features.loc[train_mask].dropna(subset=columns + [target])
         predict = features.loc[weeks.year == year].dropna(subset=columns)
@@ -213,35 +150,22 @@ def walk_forward(features: pd.DataFrame, period: str, columns: list[str],
     return pd.concat(forecasts, ignore_index=True), pd.DataFrame(diagnostics)
 
 
+def to_variance(log_pred, s2: float):
+    """The variance forecast exp(log_pred + s2/2) from a forecast of log variance."""
+    # exp(log_pred) alone is the median of a lognormal and too low on average;
+    # s2 is the variance of the log-scale errors, measured without the forecast period
+    if s2 < 0:
+        raise ValueError("s2 is a variance and cannot be negative")
+    if isinstance(log_pred, pd.Series):
+        return np.exp(log_pred + s2 / 2)
+    return np.exp(np.asarray(log_pred, dtype="float64") + s2 / 2)
+
+
 def assemble_forecasts(raw: pd.DataFrame, features: pd.DataFrame, model: str,
                        feature_set: str, variant: str = "main",
                        market: str = "wti", target: str = "y",
                        target_var: str = "y_var") -> pd.DataFrame:
-    """Put a walk-forward result into the long format of the forecast files.
-
-    The log forecast becomes a variance with the lognormal correction
-    `exp(log_pred + s2/2)`; without it the forecast is the median and too low.
-
-    Parameters
-    ----------
-    raw : pandas.DataFrame
-        Output of `walk_forward`.
-    features : pandas.DataFrame
-        Feature table, for `split` and the realised target.
-    model, feature_set : str
-        Labels stored in the file.
-    variant, market : str
-        Robustness variant and market (default "main", "wti").
-    target, target_var : str
-        Realised target columns, log scale and variance scale.
-
-    Returns
-    -------
-    pandas.DataFrame
-        Columns `FORECAST_COLUMNS`: variant, market, week, split, model,
-        feature_set, log_pred (log scale), var_pred (weekly variance), s2, y (log
-        scale), y_var (weekly variance).
-    """
+    """Put a walk-forward result into the long format of the forecast files."""
     if raw.empty:
         return pd.DataFrame(columns=FORECAST_COLUMNS)
 
@@ -259,60 +183,37 @@ def assemble_forecasts(raw: pd.DataFrame, features: pd.DataFrame, model: str,
     return out[FORECAST_COLUMNS]
 
 
-# ---------------------------------------------------------------------------
-# Residual variance on the log scale, which becomes s2
-# ---------------------------------------------------------------------------
+def har_refits(data: dict) -> pd.DataFrame:
+    """HAR over the validation years: one row per yearly refit."""
+    _, diagnostics = walk_forward(data["features"], "validation", data["sets"]["har"],
+                                  fit_predict_ols, last_week=data["last_week"])
+    return diagnostics[["year", "origin", "n_train", "n_predict",
+                        "train_first", "train_last", "s2"]]
+
+
+def check_refit_boundaries(diagnostics: pd.DataFrame) -> str:
+    """At every refit the newest training target must end by the origin."""
+    for _, row in diagnostics.iterrows():
+        target_end = pd.Timestamp(row["train_last"]) + pd.Timedelta(days=DAYS_PER_CALENDAR_WEEK)
+        if (target_end > pd.Timestamp(row["origin"])
+                or pd.Timestamp(row["train_last"]).year >= row["year"]):
+            raise AssertionError(f"refit {row['year']} uses a target from the forecast year")
+    return ("check passed: at every refit the newest training target ends by the origin, "
+            "and no training row lies inside the forecast year")
+
+
+# ---- 3. Fit functions: OLS, Lasso and random forest ----
 
 def residual_variance(residuals: np.ndarray, n_params: int = 0) -> float:
-    """Variance of the residuals, corrected for the parameters fitted.
-
-    Dividing by `n - k` keeps the estimate unbiased; for a Lasso only the
-    non-zero coefficients and the intercept count, since the others were set to
-    zero rather than estimated.
-
-    Parameters
-    ----------
-    residuals : array-like
-        Residuals on the log scale; non-finite values are ignored.
-    n_params : int
-        Number of parameters estimated.
-
-    Returns
-    -------
-    float
-        The log-scale error variance `s2`.
-    """
+    """Variance of the residuals, corrected for the number of parameters fitted."""
     residuals = np.asarray(residuals, dtype="float64")
     residuals = residuals[np.isfinite(residuals)]
     denominator = max(len(residuals) - n_params, 1)
     return float(np.sum(residuals ** 2) / denominator)
 
 
-# ---------------------------------------------------------------------------
-# OLS and Lasso (Lecture 4)
-# ---------------------------------------------------------------------------
-
 def fit_predict_ols(train, predict, columns, target):
-    """Ordinary least squares (Lecture 4); with the `har` columns this is HAR.
-
-    HAR itself (Corsi, 2009) is a benchmark from the volatility literature, not a
-    course method: it is OLS on past 1-, 4- and 12-week volatility.
-
-    Parameters
-    ----------
-    train, predict : pandas.DataFrame
-        Training rows and rows to forecast.
-    columns : list of str
-        Inputs.
-    target : str
-        Target column, log scale.
-
-    Returns
-    -------
-    dict
-        `log_pred` (Series, log scale), `s2` (training residual variance with a
-        degrees-of-freedom correction), `n_nonzero`.
-    """
+    """Ordinary least squares (Lecture 4); with the `har` columns this is HAR."""
     from sklearn.linear_model import LinearRegression
 
     model = LinearRegression().fit(train[columns], train[target])
@@ -325,40 +226,9 @@ def fit_predict_ols(train, predict, columns, target):
 
 
 def make_lasso(alpha: float):
-    """A fit function for Lasso (Lecture 4) with a given penalty.
-
-    The features are standardised in `02_prepare_data`, which Lasso needs: the
-    penalty treats every coefficient alike.
-
-    Parameters
-    ----------
-    alpha : float
-        Penalty strength.
-
-    Returns
-    -------
-    callable
-        A `fit_predict(train, predict, columns, target)` for `walk_forward`.
-    """
+    """A fit function for Lasso (Lecture 4) with a given penalty."""
     def fit_predict(train, predict, columns, target):
-        """Fit the Lasso on `train` and forecast `predict`.
-
-        Parameters
-        ----------
-        train, predict : pandas.DataFrame
-            Training rows and rows to forecast.
-        columns : list of str
-            Inputs (standardised).
-        target : str
-            Target column, log scale.
-
-        Returns
-        -------
-        dict
-            `log_pred` (log scale), `s2` (training residual variance, counting the
-            non-zero coefficients and the intercept), `n_nonzero`, `coefficients`,
-            `intercept`.
-        """
+        """Fit the Lasso on `train` and forecast `predict`."""
         from sklearn.linear_model import Lasso
 
         model = Lasso(alpha=alpha, random_state=RANDOM_STATE, max_iter=50000)
@@ -369,54 +239,14 @@ def make_lasso(alpha: float):
             "log_pred": pd.Series(model.predict(predict[columns]), index=predict.index),
             "s2": residual_variance(residuals, n_params=n_nonzero + 1),
             "n_nonzero": n_nonzero,
-            "coefficients": dict(zip(columns, model.coef_)),
-            "intercept": float(model.intercept_),
         }
     return fit_predict
 
 
-# ---------------------------------------------------------------------------
-# Random forest: bagged trees (Lecture 6)
-# ---------------------------------------------------------------------------
-
 def make_random_forest(max_depth, min_samples_leaf: int, max_features: float):
-    """A fit function for a random forest (bagged trees, Lecture 6).
-
-    `s2` comes from the out-of-bag residuals: a forest fits its training rows
-    almost perfectly, so in-sample residuals would make the lognormal correction
-    far too small.
-
-    Parameters
-    ----------
-    max_depth : int or None
-        Tree depth; None grows until the leaves are pure.
-    min_samples_leaf : int
-        Smallest leaf.
-    max_features : float
-        Share of features offered at each split.
-
-    Returns
-    -------
-    callable
-        A `fit_predict(train, predict, columns, target)` for `walk_forward`.
-    """
+    """A fit function for a random forest (bagged trees, Lecture 6)."""
     def fit_predict(train, predict, columns, target):
-        """Fit the forest on `train` and forecast `predict`.
-
-        Parameters
-        ----------
-        train, predict : pandas.DataFrame
-            Training rows and rows to forecast.
-        columns : list of str
-            Inputs.
-        target : str
-            Target column, log scale.
-
-        Returns
-        -------
-        dict
-            `log_pred` (log scale), `s2` (out-of-bag residual variance), `oob_r2`.
-        """
+        """Fit the forest on `train` and forecast `predict`."""
         from sklearn.ensemble import RandomForestRegressor
 
         model = RandomForestRegressor(
@@ -425,6 +255,9 @@ def make_random_forest(max_depth, min_samples_leaf: int, max_features: float):
             oob_score=True, n_jobs=-1, random_state=RANDOM_STATE)
         model.fit(train[columns], train[target])
         oob_residuals = train[target].to_numpy() - model.oob_prediction_
+        # trees predicted in parallel are summed in whatever order the threads finish,
+        # which moves the last digits; one thread sums them in a fixed order
+        model.set_params(n_jobs=1)
         return {
             "log_pred": pd.Series(model.predict(predict[columns]), index=predict.index),
             "s2": residual_variance(oob_residuals),
@@ -433,45 +266,11 @@ def make_random_forest(max_depth, min_samples_leaf: int, max_features: float):
     return fit_predict
 
 
-# ---------------------------------------------------------------------------
-# GARCH(1,1) (Bollerslev, 1986) - not a course method
-# ---------------------------------------------------------------------------
+# ---- 4. GARCH and the in-sample HAR-X regression ----
 
 def garch_yearly_forecasts(daily_returns: pd.Series, weeks: pd.DatetimeIndex,
                            years: list[int]) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Weekly variance forecasts from a GARCH(1,1) refitted once a year.
-
-    Not a course method (Bollerslev, 1986). Fitted on daily returns in percent
-    with a zero mean and Student-t errors. For year Y, `last_obs` is 1 January of
-    Y, so the parameters come from earlier returns only, while the variance
-    recursion still runs on the returns observed up to Friday t: frozen
-    parameters, real-time updates. The last date of each estimation sample is
-    reported because that boundary is easy to get wrong.
-
-    Parameters
-    ----------
-    daily_returns : pandas.Series
-        Daily WTI log returns, indexed by date.
-    weeks : pandas.DatetimeIndex
-        Week-ending Fridays to forecast from.
-    years : list of int
-        Years to refit for.
-
-    Returns
-    -------
-    forecasts : pandas.DataFrame
-        Columns `week`, `last_return_used`, `var_pred` (weekly variance of week
-        t+1, decimal units) and `garch_log` (its log).
-    parameters : pandas.DataFrame
-        One row per year: last date used, number of returns, omega, alpha, beta,
-        persistence, nu, convergence, log-likelihood.
-
-    Raises
-    ------
-    RuntimeError
-        If the first year's fit does not converge (later failures reuse the
-        previous year's parameters).
-    """
+    """Weekly variance forecasts from a GARCH(1,1) refitted once a year."""
     from arch import arch_model
 
     # returns in percent: the optimiser is unstable on decimal returns
@@ -538,39 +337,54 @@ def garch_yearly_forecasts(daily_returns: pd.Series, weeks: pd.DatetimeIndex,
     return forecasts, pd.DataFrame(parameters)
 
 
-# ---------------------------------------------------------------------------
-# The in-sample HAR-X regression (an economic test, not a forecast)
-# ---------------------------------------------------------------------------
+def fit_garch(data: dict) -> tuple[pd.DataFrame, str]:
+    """GARCH(1,1) refitted every year from the sample start."""
+    features, periods = data["features"], data["periods"]
+    first_year = features.index.min().year
+    last_period_year = max(period_years(periods[-1], data["last_week"]))
+    years = list(range(first_year, last_period_year + 1))
+    garch, params = garch_yearly_forecasts(data["daily_returns"], features.index, years)
+    lines = [f"GARCH refits: {years[0]} to {years[-1]} ({len(years)} fits)"]
+    if not params["converged"].all():
+        failed = params.loc[~params["converged"], "year"].tolist()
+        lines.append("WARNING: these GARCH fits did not converge and reuse the previous "
+                     f"year's parameters: {failed}")
+    else:
+        lines.append("every GARCH fit converged.")
+    return garch, "\n".join(lines)
+
+
+def check_garch_week(data: dict, garch: pd.DataFrame) -> str:
+    """For one Friday, the last daily return used must not come after it."""
+    example_week = garch.loc[garch["week"] >= pd.Timestamp(TRAIN_END), "week"].iloc[0]
+    row = garch.loc[garch["week"] == example_week].iloc[0]
+    scale = GARCH_RETURN_SCALE
+    used = (data["daily_returns"].dropna() * scale).loc[:row["last_return_used"]]
+    if pd.Timestamp(row["last_return_used"]) > pd.Timestamp(row["week"]):
+        raise AssertionError("the GARCH forecast used a return from after Friday t")
+    return (f"check passed: the GARCH forecast made on {pd.Timestamp(row['week']).date()} "
+            f"uses returns up to {used.index.max().date()} only")
+
+
+def garch_frame(garch: pd.DataFrame, features: pd.DataFrame) -> pd.DataFrame:
+    """GARCH forecasts in the long format of the forecast files."""
+    # GARCH already forecasts a variance, so it needs no lognormal correction
+    rows = garch.set_index("week").reindex(features.index).dropna(subset=["var_pred"])
+    return pd.DataFrame({
+        "variant": "main", "market": "wti", "week": rows.index,
+        "split": features.loc[rows.index, "split"].to_numpy(),
+        "model": "GARCH", "feature_set": "garch",
+        "log_pred": rows["garch_log"].to_numpy(),
+        "var_pred": rows["var_pred"].to_numpy(), "s2": 0.0,
+        "y": features.loc[rows.index, "y"].to_numpy(),
+        "y_var": features.loc[rows.index, "y_var"].to_numpy(),
+    })
+
 
 def harx_insample(features: pd.DataFrame, columns: list[str],
                   end: str, target: str = "y",
                   lags: int = NEWEY_WEST_LAGS) -> pd.DataFrame:
-    """In-sample OLS of the target on a feature set, with Newey-West errors.
-
-    An economic test, not a forecast: do the oil features carry a signal at all
-    over the pre-test data? Newey-West errors (not a course method) allow for
-    autocorrelation and volatility clustering.
-
-    Parameters
-    ----------
-    features : pandas.DataFrame
-        Feature table.
-    columns : list of str
-        Regressors (standardised).
-    end : str
-        Last date included.
-    target : str
-        Target column, log scale.
-    lags : int
-        Newey-West lags.
-
-    Returns
-    -------
-    pandas.DataFrame
-        Index `term`; columns `coefficient` (log units per standard deviation),
-        `newey_west_se`, `t_statistic`, `p_value`. `attrs` hold n, R-squared and
-        the sample end.
-    """
+    """In-sample OLS of the target on a feature set, with Newey-West errors."""
     import statsmodels.api as sm
 
     sample = features.loc[:end].dropna(subset=columns + [target])
@@ -590,33 +404,305 @@ def harx_insample(features: pd.DataFrame, columns: list[str],
     return table
 
 
-# ---------------------------------------------------------------------------
-# LSTM (Lectures 7-8), learning what HAR misses
-# ---------------------------------------------------------------------------
+def fit_harx(data: dict) -> tuple[pd.DataFrame, str]:
+    """HAR-X in sample up to the end of validation, Newey-West errors (saved)."""
+    harx = harx_insample(data["features"], data["sets"]["full"], end=VALID_END,
+                         lags=NEWEY_WEST_LAGS)
+    saved = save_csv(harx, HARX_INSAMPLE_PATH)
+    return harx.round(4), (f"sample ends {harx.attrs['sample_end']}, n = {harx.attrs['n_obs']}, "
+                           f"R-squared = {harx.attrs['r_squared']:.3f}\n{saved}")
+
+
+# ---- 5. Tuning on validation ----
+
+def allowed_periods(run_test: bool, run_final: bool) -> list[str]:
+    """The periods the gates in `config.py` allow."""
+    periods = ["validation"]
+    if run_test:
+        periods.append("test")
+    if run_final:
+        periods.append("final")
+    return periods
+
+
+def validation_qlike(features: pd.DataFrame, columns: list[str], fit_predict,
+                     target: str = "y", target_var: str = "y_var") -> float:
+    """QLIKE of one candidate model over the validation period."""
+    from .evaluation import qlike
+
+    raw, _ = walk_forward(features, "validation", columns, fit_predict, target=target)
+    if raw.empty:
+        return float("inf")
+    forecasts = assemble_forecasts(raw, features, "candidate", "candidate",
+                                   target=target, target_var=target_var)
+    return qlike(forecasts["y_var"], forecasts["var_pred"])
+
+
+def plain(value) -> str:
+    """A setting as plain text (0.0316, 5, 1.0, None), never as np.float64(...)."""
+    if value is None or value == "None" or (isinstance(value, float) and np.isnan(value)):
+        return "None"
+    if isinstance(value, (int, np.integer)):
+        return str(int(value))
+    # a float that is a whole number keeps its ".0": max_features=1.0 means every
+    # feature, while max_features=1 would mean a single one
+    return f"{float(value):.1f}" if float(value).is_integer() else f"{float(value):.3g}"
+
+
+def settings_text(candidate: dict) -> str:
+    """Hyperparameters as 'max_depth=5, min_samples_leaf=10, max_features=0.5'."""
+    return ", ".join(f"{key}={plain(value)}" for key, value in candidate.items())
+
+
+def elapsed(seconds: float) -> str:
+    """A duration as '45 s' or '2 min 10 s'."""
+    minutes, seconds = divmod(int(round(seconds)), 60)
+    return f"{minutes} min {seconds} s" if minutes else f"{seconds} s"
+
+
+FAMILY_TEXT = {"Lasso": "Lasso", "RandomForest": "random forest", "LSTM": "LSTM"}
+
+
+def read_saved_tuning() -> pd.DataFrame | None:
+    """The tuning table of the last full run, which --fast reuses; None if there is none."""
+    return pd.read_csv(TUNING_VALIDATION_PATH) if TUNING_VALIDATION_PATH.exists() else None
+
+
+def _exact(value):
+    """A setting in one comparable form: None, or a float (the CSV turns ints into floats)."""
+    if value is None or value == "None" or pd.isna(value):
+        return None
+    return float(value)
+
+
+def saved_score(saved: pd.DataFrame, model: str, feature_set: str, candidate: dict) -> float:
+    """Validation QLIKE of one candidate in the saved tuning table (--fast)."""
+    rows = saved[(saved["model"] == model) & (saved["feature_set"] == feature_set)]
+    wanted = {key: _exact(value) for key, value in candidate.items()}
+    match = [all(_exact(row[key]) == value for key, value in wanted.items())
+             for _, row in rows.iterrows()]
+    if sum(match) != 1:
+        raise ValueError(f"{TUNING_VALIDATION_PATH.name} has no score for {model} / "
+                         f"{feature_set} with {settings_text(candidate)}: the grid has "
+                         "changed since it was written, so run without --fast")
+    return float(rows.loc[match, "validation_qlike"].iloc[0])
+
+
+def tune(features: pd.DataFrame, columns: list[str], candidates: list[dict],
+         build, feature_set: str, model: str, target: str = "y",
+         target_var: str = "y_var", saved: pd.DataFrame | None = None) -> pd.DataFrame:
+    """Score every hyperparameter candidate on validation, lowest QLIKE first."""
+    # build(**candidate) returns a fit function. With saved (--fast), each candidate's
+    # score is read from the last full run instead, so the same candidate is chosen
+    rows, started = [], time.perf_counter()
+    for number, candidate in enumerate(candidates, start=1):
+        if saved is None:
+            score = validation_qlike(features, columns, build(**candidate),
+                                     target=target, target_var=target_var)
+            # one line per candidate: the forest and the LSTM take minutes per set
+            print(f"  {FAMILY_TEXT[model]}, {feature_set}: {number}/{len(candidates)}  "
+                  f"{settings_text(candidate)}  QLIKE {score:.4f}  "
+                  f"({elapsed(time.perf_counter() - started)})", flush=True)
+        else:
+            score = saved_score(saved, model, feature_set, candidate)
+        rows.append({
+            "model": model, "feature_set": feature_set,
+            **{k: ("None" if v is None else v) for k, v in candidate.items()},
+            "validation_qlike": score,
+        })
+    table = pd.DataFrame(rows).sort_values("validation_qlike").reset_index(drop=True)
+    table["chosen"] = False
+    table.loc[0, "chosen"] = True
+    return table
+
+
+def best_candidate(table: pd.DataFrame, keys: list[str]) -> dict:
+    """The chosen hyperparameters of a tuning table."""
+    row = table.loc[table["chosen"]].iloc[0]
+    chosen = {}
+    for key in keys:
+        value = row[key]
+        chosen[key] = None if value == "None" else value
+    return chosen
+
+
+LASSO_KEYS = ["alpha"]
+
+RF_KEYS = ["max_depth", "min_samples_leaf", "max_features"]
+
+LSTM_KEYS = ["look_back", "units"]
+
+
+def lasso_candidates() -> list[dict]:
+    """The Lasso grid."""
+    return [{"alpha": alpha} for alpha in LASSO_ALPHAS]
+
+
+def rf_candidates() -> list[dict]:
+    """The random-forest grid."""
+    return [{"max_depth": depth, "min_samples_leaf": leaf, "max_features": share}
+            for depth in RF_MAX_DEPTH for leaf in RF_MIN_SAMPLES_LEAF for share in RF_MAX_FEATURES]
+
+
+def ml_sets(sets: dict) -> dict:
+    """The feature sets of the Lasso and the random forest, and any the amendment adopted."""
+    names = ["base", "full", "full_pca", *ADOPTED_FEATURE_SETS]
+    return {name: sets[name] for name in names}
+
+
+def chosen_fit(tuning: pd.DataFrame, model: str, feature_set: str):
+    """The fit function with the settings chosen on validation; nothing is retuned."""
+    if model == "HAR":
+        return fit_predict_ols
+    row = tuning[(tuning["model"] == model) & (tuning["feature_set"] == feature_set)
+                 & tuning["chosen"]].iloc[0]
+    if model == "Lasso":
+        return make_lasso(float(row["alpha"]))
+    depth = row["max_depth"]
+    depth = None if depth is None or depth == "None" or pd.isna(depth) else int(depth)
+    return make_random_forest(depth, int(row["min_samples_leaf"]), float(row["max_features"]))
+
+
+def _tune_sets(data: dict, candidates: list[dict], build, model: str, keys: list[str],
+               sets: dict) -> tuple[pd.DataFrame, str]:
+    """Tune one family on each feature set, on validation alone."""
+    tables, lines = [], []
+    for name, columns in sets.items():
+        table = tune(data["features"], columns, candidates, build, name, model,
+                     saved=data.get("saved_tuning"))
+        tables.append(table)
+        lines.append(f"chosen for {FAMILY_TEXT[model]}, {name}: "
+                     f"{settings_text(best_candidate(table, keys))}  "
+                     f"(validation QLIKE {table['validation_qlike'].iloc[0]:.5f})")
+    return pd.concat(tables, ignore_index=True), "\n".join(lines)
+
+
+def save_tuning(lasso_tuning: pd.DataFrame, rf_tuning: pd.DataFrame,
+                lstm_tuning: pd.DataFrame) -> str:
+    """One tuning table for every family, all chosen on validation alone."""
+    tuning = pd.concat([lasso_tuning, rf_tuning, lstm_tuning], ignore_index=True)
+    return save_csv(tuning, TUNING_VALIDATION_PATH, index=False)
+
+
+# ---- 6. Lasso and random forest ----
+
+def tune_lasso(data: dict) -> tuple[pd.DataFrame, str]:
+    """Validation QLIKE of every Lasso penalty, for base, full and full_pca."""
+    return _tune_sets(data, lasso_candidates(), make_lasso, "Lasso", LASSO_KEYS,
+                      ml_sets(data["sets"]))
+
+
+def linear_forecasts(data: dict, lasso_tuning: pd.DataFrame,
+                     garch: pd.DataFrame) -> pd.DataFrame:
+    """HAR, GARCH and the tuned Lasso models over every allowed period."""
+    features, periods, last_week = data["features"], data["periods"], data["last_week"]
+    frames = []
+    for period in periods:
+        raw, _ = walk_forward(features, period, data["sets"]["har"], fit_predict_ols,
+                              last_week=last_week)
+        frames.append(assemble_forecasts(raw, features, "HAR", "har"))
+    garch_rows = garch_frame(garch, features)
+    frames.append(garch_rows[garch_rows["split"].isin(periods)][FORECAST_COLUMNS])
+    for name, columns in ml_sets(data["sets"]).items():
+        fit = chosen_fit(lasso_tuning, "Lasso", name)
+        for period in periods:
+            raw, _ = walk_forward(features, period, columns, fit, last_week=last_week)
+            frames.append(assemble_forecasts(raw, features, "Lasso", name))
+    return pd.concat(frames, ignore_index=True)
+
+
+def tune_rf(data: dict) -> tuple[pd.DataFrame, str]:
+    """Validation QLIKE of every random-forest setting, for base, full and full_pca."""
+    candidates = rf_candidates()
+    table, text = _tune_sets(data, candidates, make_random_forest, "RandomForest", RF_KEYS,
+                             ml_sets(data["sets"]))
+    return table, (f"{len(candidates)} candidates per feature set, {RF_N_ESTIMATORS} trees "
+                   f"each, {len(ml_sets(data['sets']))} feature sets\n{text}")
+
+
+def rf_forecasts(data: dict, rf_tuning: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
+    """The tuned random forests over every allowed period, and their refits (for oob_table)."""
+    features, last_week = data["features"], data["last_week"]
+    frames, rf_refits = [], {}
+    for name, columns in ml_sets(data["sets"]).items():
+        fit = chosen_fit(rf_tuning, "RandomForest", name)
+        for period in data["periods"]:
+            raw, refits = walk_forward(features, period, columns, fit, last_week=last_week)
+            frames.append(assemble_forecasts(raw, features, "RandomForest", name))
+            rf_refits[(name, period)] = refits
+    return pd.concat(frames, ignore_index=True), rf_refits
+
+
+def oob_table(rf_refits: dict) -> pd.DataFrame:
+    """Out-of-bag R-squared of each validation refit, by feature set."""
+    oob = pd.concat([d.assign(feature_set=name) for (name, period), d in rf_refits.items()
+                     if period == "validation"])
+    return oob.pivot_table(index="year", columns="feature_set", values="oob_r2").round(3)
+
+
+# ---- 7. Hybrids: the GARCH forecast as an extra feature ----
+
+def add_garch_feature(data: dict, garch: pd.DataFrame) -> tuple[list[str], str]:
+    """Add the scaled, clipped GARCH forecast to the features; return the hybrid set."""
+    # changes data["features"] in place
+    features = data["features"]
+    features["garch_log"] = garch.set_index("week")["garch_log"].reindex(features.index)
+    train_mask = features["split"] == "train"
+    scaler_params = ft.fit_scaler(features, train_mask, columns=["garch_log"])
+    scaled = ft.apply_scaler(features, scaler_params)
+    limits = ft.fit_clip_limits(scaled, train_mask)
+    clipped, _ = ft.apply_clipping(scaled, limits)
+    features["garch_log_z"] = clipped["garch_log_z"]
+    hybrid_columns = data["sets"]["full"] + ["garch_log_z"]
+    text = (f"{scaler_params.round(4).to_string(index=False)}\n\n"
+            f"garch_log is available for {int(features['garch_log'].notna().sum())} "
+            f"of {len(features)} weeks\n"
+            f"clipped to [{limits['lower'].iloc[0]:.3f}, {limits['upper'].iloc[0]:.3f}] "
+            "on the standardised scale\n"
+            f"the hybrid feature set has {len(hybrid_columns)} columns")
+    return hybrid_columns, text
+
+
+def tune_hybrids(data: dict, hybrid_columns: list[str], lasso_tuning: pd.DataFrame,
+                 rf_tuning: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame, str]:
+    """Tune both hybrids on their parents' grids; their rows follow each family's others."""
+    hybrid = {"hybrid": hybrid_columns}
+    lasso_hybrid, lasso_text = _tune_sets(data, lasso_candidates(), make_lasso, "Lasso",
+                                          LASSO_KEYS, hybrid)
+    rf_hybrid, rf_text = _tune_sets(data, rf_candidates(), make_random_forest,
+                                    "RandomForest", RF_KEYS, hybrid)
+    return (pd.concat([lasso_tuning, lasso_hybrid], ignore_index=True),
+            pd.concat([rf_tuning, rf_hybrid], ignore_index=True),
+            f"{lasso_text}\n{rf_text}")
+
+
+def hybrid_forecasts(data: dict, hybrid_columns: list[str], lasso_tuning: pd.DataFrame,
+                     rf_tuning: pd.DataFrame, linear: pd.DataFrame, rf: pd.DataFrame,
+                     rf_refits: dict) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Both hybrids over every allowed period, added to the linear and forest forecasts."""
+    # the forest refits are added to rf_refits, for the out-of-bag table
+    features, last_week = data["features"], data["last_week"]
+    lasso_fit = chosen_fit(lasso_tuning, "Lasso", "hybrid")
+    rf_fit = chosen_fit(rf_tuning, "RandomForest", "hybrid")
+    lasso_frames, rf_frames = [], []
+    for period in data["periods"]:
+        raw, _ = walk_forward(features, period, hybrid_columns, lasso_fit,
+                              last_week=last_week)
+        lasso_frames.append(assemble_forecasts(raw, features, "Lasso-hybrid", "hybrid"))
+        raw, refits = walk_forward(features, period, hybrid_columns, rf_fit,
+                                   last_week=last_week)
+        rf_frames.append(assemble_forecasts(raw, features, "RF-hybrid", "hybrid"))
+        rf_refits[("hybrid", period)] = refits
+    # appended after the other sets, so each forecast file keeps the same row order
+    return (pd.concat([linear, *lasso_frames], ignore_index=True),
+            pd.concat([rf, *rf_frames], ignore_index=True))
+
+
+# ---- 8. The LSTM ----
 
 def make_sequences(frame: pd.DataFrame, columns: list[str], look_back: int
                    ) -> tuple[np.ndarray, pd.DatetimeIndex]:
-    """Turn the feature table into sequences of the last `look_back` weeks.
-
-    The sequence for week t covers weeks t-look_back+1 .. t, so it never reaches
-    past t.
-
-    Parameters
-    ----------
-    frame : pandas.DataFrame
-        Feature table in time order.
-    columns : list of str
-        Inputs per week.
-    look_back : int
-        Weeks per sequence.
-
-    Returns
-    -------
-    sequences : numpy.ndarray
-        Shape (n, look_back, len(columns)), float32.
-    end_weeks : pandas.DatetimeIndex
-        The last week of each sequence, used to match it to its target.
-    """
+    """Turn the feature table into sequences of the last `look_back` weeks."""
     values = frame[columns].to_numpy(dtype="float32")
     weeks = pd.DatetimeIndex(frame.index)
     if len(frame) < look_back:
@@ -627,28 +713,8 @@ def make_sequences(frame: pd.DataFrame, columns: list[str], look_back: int
 
 
 def build_lstm(look_back: int, n_features: int, units: int):
-    """One LSTM layer with dropout and an L2 penalty, then a linear output (Lectures 7-8).
-
-    Small on purpose: with a few hundred sequences a larger network would
-    memorise them.
-
-    Parameters
-    ----------
-    look_back : int
-        Weeks per input sequence.
-    n_features : int
-        Inputs per week.
-    units : int
-        LSTM units.
-
-    Returns
-    -------
-    tensorflow.keras.Sequential
-        Compiled with mean squared error and Adam.
-    """
+    """One LSTM layer with dropout and an L2 penalty, then a linear output (Lectures 7-8)."""
     import tensorflow as tf
-
-    from .config import LSTM_DROPOUT, LSTM_L2, LSTM_LEARNING_RATE
 
     model = tf.keras.Sequential([
         tf.keras.layers.Input((look_back, n_features)),
@@ -661,63 +727,13 @@ def build_lstm(look_back: int, n_features: int, units: int):
 
 
 def make_lstm(look_back: int, units: int, history: pd.DataFrame | None = None):
-    """A fit function for the LSTM that learns a correction to HAR (Lectures 7-8).
-
-    At each refit HAR is fitted on the earlier 80% of the training rows, the
-    network learns `e = y - HAR`, and the forecast is `HAR + LSTM(e)`. The
-    network only learns what HAR misses; the linear part can still follow very
-    high volatility (April 2020), which a bounded LSTM output cannot; and with
-    no signal left
-    the forecast falls back to HAR.
-
-    Parameters
-    ----------
-    look_back : int
-        Weeks per input sequence.
-    units : int
-        LSTM units.
-    history : pandas.DataFrame, optional
-        Full feature table: a sequence ending in the first forecast week reaches
-        back into earlier weeks.
-
-    Returns
-    -------
-    callable
-        A `fit_predict(train, predict, columns, target)` for `walk_forward`.
-    """
+    """A fit function for the LSTM that learns a correction to HAR (Lectures 7-8)."""
+    # history is the full feature table: a sequence ending in the first forecast week
+    # reaches back into earlier weeks
     def fit_predict(train, predict, columns, target):
-        """Fit HAR plus the LSTM correction on `train` and forecast `predict`.
-
-        The latest `LSTM_HOLDOUT_SHARE` of the training rows is held out for early
-        stopping; each seed is set before its network is built.
-
-        Parameters
-        ----------
-        train, predict : pandas.DataFrame
-            Training rows and rows to forecast.
-        columns : list of str
-            Inputs; must include the three HAR inputs.
-        target : str
-            Target column, log scale.
-
-        Returns
-        -------
-        dict
-            `log_pred` (log scale, mean over seeds), `s2` (hold-out error variance),
-            `n_weights`, `n_fit_sequences`, `n_holdout_sequences`, `epochs`,
-            `epochs_mean`, `seed_spread` (log units).
-
-        Raises
-        ------
-        ValueError
-            If `columns` has no HAR input, or the training rows are too few for the
-            look-back.
-        """
+        """Fit HAR plus the LSTM correction on `train` and forecast `predict`."""
         import tensorflow as tf
         from sklearn.linear_model import LinearRegression
-
-        from .config import (LSTM_BATCH_SIZE, LSTM_HOLDOUT_SHARE,
-                             LSTM_MAX_EPOCHS, LSTM_N_SEEDS, LSTM_PATIENCE)
 
         frame = train if history is None else history
         har_columns = [c for c in columns if c.startswith(("har_", "brent_har_"))]
@@ -734,38 +750,14 @@ def make_lstm(look_back: int, units: int, history: pd.DataFrame | None = None):
         har = LinearRegression().fit(fit_rows[har_columns], fit_rows[target])
 
         def har_prediction(rows):
-            """HAR forecast for some rows, from the HAR fitted on the earlier rows.
-
-            Parameters
-            ----------
-            rows : pandas.DataFrame
-                Rows with the HAR inputs.
-
-            Returns
-            -------
-            pandas.Series
-                Forecast of the target, log scale.
-            """
+            """HAR forecast for some rows, from the HAR fitted on the earlier rows."""
             return pd.Series(har.predict(rows[har_columns]), index=rows.index)
 
         sequences, end_weeks = make_sequences(frame, columns, look_back)
         position = pd.Series(range(len(end_weeks)), index=end_weeks)
 
         def inputs_for(rows):
-            """Sequences for the weeks in `rows` that have a full look-back.
-
-            Parameters
-            ----------
-            rows : pandas.DataFrame
-                Rows to build sequences for; earlier weeks come from `history`.
-
-            Returns
-            -------
-            sequences : numpy.ndarray
-                Shape (n, look_back, n_features).
-            kept : pandas.DataFrame
-                The rows of `rows` that have a sequence, in the same order.
-            """
+            """Sequences for the weeks in `rows` that have a full look-back."""
             wanted = position.reindex(rows.index).dropna().astype(int)
             return sequences[wanted.to_numpy()], rows.loc[wanted.index]
 
@@ -816,122 +808,128 @@ def make_lstm(look_back: int, units: int, history: pd.DataFrame | None = None):
     return fit_predict
 
 
-# ---------------------------------------------------------------------------
-# Tuning on the validation period, and the period gates
-# ---------------------------------------------------------------------------
-
-def allowed_periods(run_test: bool, run_final: bool) -> list[str]:
-    """The periods the gates in `config.py` allow.
-
-    Parameters
-    ----------
-    run_test, run_final : bool
-        `config.RUN_TEST` and `config.RUN_FINAL`.
-
-    Returns
-    -------
-    list of str
-        Always "validation"; "test" and "final" only when their gate is open.
-    """
-    periods = ["validation"]
-    if run_test:
-        periods.append("test")
-    if run_final:
-        periods.append("final")
-    return periods
+def lstm_sets(sets: dict) -> dict:
+    """base and full_pca: full would give the network 16 inputs for a few hundred sequences."""
+    return {"base": sets["base"], "full_pca": sets["full_pca"]}
 
 
-def validation_qlike(features: pd.DataFrame, columns: list[str], fit_predict,
-                     target: str = "y", target_var: str = "y_var") -> float:
-    """QLIKE of one candidate model over the validation period.
-
-    Parameters
-    ----------
-    features : pandas.DataFrame
-        Feature table.
-    columns : list of str
-        Inputs.
-    fit_predict : callable
-        Fit function from one of the `make_*` builders.
-    target, target_var : str
-        Target columns, log and variance scale.
-
-    Returns
-    -------
-    float
-        Validation QLIKE on the variance scale; infinity if nothing was forecast.
-    """
-    from .evaluation import qlike
-
-    raw, _ = walk_forward(features, "validation", columns, fit_predict, target=target)
-    if raw.empty:
-        return float("inf")
-    forecasts = assemble_forecasts(raw, features, "candidate", "candidate",
-                                   target=target, target_var=target_var)
-    return qlike(forecasts["y_var"], forecasts["var_pred"])
+def lstm_candidates() -> list[dict]:
+    """The LSTM grid."""
+    return [{"look_back": look, "units": units} for look in LSTM_LOOK_BACK for units in LSTM_UNITS]
 
 
-def tune(features: pd.DataFrame, columns: list[str], candidates: list[dict],
-         build, feature_set: str, model: str, target: str = "y",
-         target_var: str = "y_var") -> pd.DataFrame:
-    """Score every hyperparameter candidate on validation, lowest QLIKE first.
+def lstm_settings() -> str:
+    """The LSTM grid and fixed settings."""
+    import tensorflow as tf
 
-    Only validation is touched; the chosen settings are then frozen.
-
-    Parameters
-    ----------
-    features : pandas.DataFrame
-        Feature table.
-    columns : list of str
-        Inputs.
-    candidates : list of dict
-        Hyperparameter settings.
-    build : callable
-        `build(**candidate)` returns a fit function.
-    feature_set, model : str
-        Labels for the table.
-    target, target_var : str
-        Target columns.
-
-    Returns
-    -------
-    pandas.DataFrame
-        One row per candidate with its settings, `validation_qlike` and `chosen`
-        (True for the lowest).
-    """
-    rows = []
-    for candidate in candidates:
-        fit_predict = build(**candidate)
-        rows.append({
-            "model": model, "feature_set": feature_set,
-            **{k: ("None" if v is None else v) for k, v in candidate.items()},
-            "validation_qlike": validation_qlike(features, columns, fit_predict,
-                                                 target=target, target_var=target_var),
-        })
-    table = pd.DataFrame(rows).sort_values("validation_qlike").reset_index(drop=True)
-    table["chosen"] = False
-    table.loc[0, "chosen"] = True
-    return table
+    # a fresh network is built for every seed, which TensorFlow reports as retracing
+    tf.get_logger().setLevel("ERROR")
+    return (f"LSTM (tensorflow {tf.__version__}): grid "
+            f"{[(c['look_back'], c['units']) for c in lstm_candidates()]}; dropout "
+            f"{LSTM_DROPOUT}, L2 {LSTM_L2}, learning rate {LSTM_LEARNING_RATE}, batch "
+            f"{LSTM_BATCH_SIZE}, at most {LSTM_MAX_EPOCHS} epochs (patience {LSTM_PATIENCE}), "
+            f"{LSTM_N_SEEDS} seeds")
 
 
-def best_candidate(table: pd.DataFrame, keys: list[str]) -> dict:
-    """The chosen hyperparameters from a tuning table.
+def tune_lstm(data: dict, set_name: str) -> tuple[pd.DataFrame, str]:
+    """Validation QLIKE of every LSTM setting for one feature set."""
+    build = partial(make_lstm, history=data["features"])
+    table = tune(data["features"], lstm_sets(data["sets"])[set_name], lstm_candidates(),
+                 build, set_name, "LSTM", saved=data.get("saved_tuning"))
+    chosen = best_candidate(table, LSTM_KEYS)
+    return table, (f"chosen for LSTM, {set_name}: look-back {plain(chosen['look_back'])} weeks, "
+                   f"{plain(chosen['units'])} units  "
+                   f"(validation QLIKE {table['validation_qlike'].iloc[0]:.5f})")
 
-    Parameters
-    ----------
-    table : pandas.DataFrame
-        Output of `tune`.
-    keys : list of str
-        Hyperparameter names.
 
-    Returns
-    -------
-    dict
-        Name -> chosen value ("None" turned back into None).
-    """
-    row = table.loc[table["chosen"]].iloc[0]
-    chosen = {}
-    for key in keys:
-        value = row[key]
-        chosen[key] = None if value == "None" else value
-    return chosen
+def lstm_period(data: dict, lstm_tuning: pd.DataFrame, period: str) -> tuple[list, str]:
+    """LSTM forecasts for one period, with the settings chosen on validation."""
+    if period not in data["periods"]:
+        return [], f"{period}: gate closed, no forecast made"
+    features = data["features"]
+    frames = []
+    for name, columns in lstm_sets(data["sets"]).items():
+        row = lstm_tuning[(lstm_tuning["feature_set"] == name) & lstm_tuning["chosen"]].iloc[0]
+        look_back, units = int(row["look_back"]), int(row["units"])
+        raw, _ = walk_forward(features, period, columns,
+                              make_lstm(look_back, units, history=features),
+                              last_week=data["last_week"])
+        frames.append(assemble_forecasts(raw, features, "LSTM", name))
+    return frames, f"{period}: {sum(len(f) for f in frames)} LSTM forecasts"
+
+
+# ---- 9. Step 3: fit every model and save the forecasts ----
+
+def check_forecasts(forecasts: pd.DataFrame, periods: list[str]) -> str:
+    """Every forecast positive and finite, one per model and week, inside the allowed periods."""
+    if not (np.isfinite(forecasts["var_pred"]).all() and (forecasts["var_pred"] > 0).all()):
+        raise AssertionError("a forecast is not positive and finite")
+    duplicated = forecasts.duplicated(
+        subset=["variant", "market", "model", "feature_set", "week"]).sum()
+    if duplicated:
+        raise AssertionError(f"{duplicated} duplicated forecasts")
+    if not set(forecasts["split"]) <= set(periods):
+        raise AssertionError(f"a forecast lies outside the allowed periods: "
+                             f"{set(forecasts['split'])}")
+    return "ASSERTIONS PASS: forecasts positive, finite, unique and inside the allowed periods."
+
+
+def save_forecasts(forecasts: pd.DataFrame, path, periods: list[str]) -> str:
+    """Check one forecast file, then write it."""
+    return f"{check_forecasts(forecasts, periods)}\n{save_csv(forecasts, path, index=False)}"
+
+
+def fit_benchmarks(data: dict) -> pd.DataFrame:
+    """Check the refit boundaries, fit GARCH and the in-sample HAR-X; return the GARCH forecasts."""
+    print(check_refit_boundaries(har_refits(data)))
+    garch, text = fit_garch(data)
+    print(text)
+    print(check_garch_week(data, garch))
+    print(fit_harx(data)[1])
+    return garch
+
+
+def fit_lasso_forest_and_hybrids(data: dict, garch: pd.DataFrame
+                                 ) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Tune and fit the Lasso, the forest and both hybrids; save them with HAR and GARCH."""
+    lasso_tuning, text = tune_lasso(data)
+    print(text)
+    linear = linear_forecasts(data, lasso_tuning, garch)
+    rf_tuning, text = tune_rf(data)
+    print(text)
+    rf, rf_refits = rf_forecasts(data, rf_tuning)
+    hybrid_columns, text = add_garch_feature(data, garch)
+    print(text)
+    lasso_tuning, rf_tuning, text = tune_hybrids(data, hybrid_columns, lasso_tuning, rf_tuning)
+    print(text)
+    linear, rf = hybrid_forecasts(data, hybrid_columns, lasso_tuning, rf_tuning, linear, rf,
+                                  rf_refits)
+    print(f"random-forest out-of-bag R-squared by validation year:\n{oob_table(rf_refits)}")
+    print(save_forecasts(linear, FORECASTS_LINEAR_PATH, data["periods"]))
+    print(save_forecasts(rf, FORECASTS_RF_PATH, data["periods"]))
+    return lasso_tuning, rf_tuning
+
+
+def fit_lstm(data: dict) -> pd.DataFrame:
+    """Tune the LSTM on validation, forecast every open period and save the forecasts."""
+    print(lstm_settings())
+    parts = [tune_lstm(data, name) for name in lstm_sets(data["sets"])]
+    print("\n".join(text for _, text in parts))
+    lstm_tuning = pd.concat([table for table, _ in parts], ignore_index=True)
+    frames = []
+    for period in SPLIT_NAMES[1:]:
+        period_frames, text = lstm_period(data, lstm_tuning, period)
+        frames += period_frames
+        print(text)
+    print(save_forecasts(pd.concat(frames, ignore_index=True), FORECASTS_LSTM_PATH,
+                         data["periods"]))
+    return lstm_tuning
+
+
+def forecast_summary() -> str:
+    """One line on the forecast files step 3 saved."""
+    paths = [FORECASTS_LINEAR_PATH, FORECASTS_RF_PATH, FORECASTS_LSTM_PATH]
+    forecasts = pd.concat([pd.read_csv(path) for path in paths], ignore_index=True)
+    models = (forecasts["model"] + " / " + forecasts["feature_set"]).nunique()
+    return (f"-> {len(forecasts)} weekly forecasts of {models} models saved, for "
+            f"{', '.join(forecasts['split'].unique())}")
