@@ -59,7 +59,7 @@ TEST_END = "2024-12-31"    # test:       2019 - 2024, final: 2025 - last week wi
 # Step 4 looks at each period once. The gates below keep the test and the final
 # hold-out closed until the validation work is finished and committed.
 RUN_TEST = True
-RUN_FINAL = False
+RUN_FINAL = True
 
 # Weeks, volatility and the EIA release rule (step 2)
 
