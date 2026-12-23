@@ -33,7 +33,7 @@ from .data_loader import read_series, require, save_csv
 # ---- 1. Seasonal norms ----
 
 def _week_positions(index: pd.DatetimeIndex) -> tuple[dict, list]:
-    """Map each (ISO year, ISO week) to its position on the weekly grid."""
+    """Position of each (ISO year, ISO week) on the grid, to find the same week in past years."""
     calendar = index.isocalendar()
     keys = list(zip(calendar["year"].astype(int), calendar["week"].astype(int)))
     return {key: position for position, key in enumerate(keys)}, keys
@@ -41,7 +41,7 @@ def _week_positions(index: pd.DatetimeIndex) -> tuple[dict, list]:
 
 def _seasonal_positions(by_key: dict, iso_year: int, iso_week: int,
                         own_position: int, years: int, week_window: int) -> list[int]:
-    """Positions of the comparable weeks in the previous years."""
+    """Positions of the comparable weeks in the previous years, never the current one."""
     positions = []
     for back in range(1, years + 1):
         anchor = by_key.get((iso_year - back, iso_week))
@@ -61,7 +61,7 @@ def seasonal_average(values: pd.Series,
                      years: int = SEASONAL_YEARS,
                      week_window: int = SEASONAL_WEEK_WINDOW,
                      min_values: int = SEASONAL_MIN_VALUES) -> pd.Series:
-    """What this week of the year usually looks like, from earlier years only."""
+    """What this week of the year usually looks like: stocks are seasonal, so levels mislead."""
     by_key, keys = _week_positions(values.index)
     data = values.to_numpy(dtype="float64")
 
@@ -100,7 +100,7 @@ def seasonal_average_sources(values: pd.Series, week: pd.Timestamp,
 
 def eia_history(names: list[str] | None = None,
                 max_ffill: int = MAX_FORWARD_FILL_WEEKS) -> pd.DataFrame:
-    """The EIA weekly history on a complete Friday grid, short gaps carried forward."""
+    """The EIA history on a complete Friday grid, so a shift by n rows is a shift by n weeks."""
     names = dl.EIA_NAMES if names is None else names
     series = {name: read_series(name) for name in names}
     first = min(s.dropna().index.min() for s in series.values())
@@ -116,7 +116,7 @@ def eia_history(names: list[str] | None = None,
 
 
 def build_oil_features(history: pd.DataFrame | None = None) -> pd.DataFrame:
-    """The 12 oil-market features, indexed by EIA week."""
+    """The 12 oil-market features: surprises, scarcity against the norm, and flows."""
     history = eia_history() if history is None else history
     features = {}
 
@@ -155,7 +155,7 @@ def build_oil_features(history: pd.DataFrame | None = None) -> pd.DataFrame:
 
 
 def rolling_scores(oil: pd.DataFrame) -> pd.DataFrame:
-    """Each oil feature scored against its own previous ROLLING_Z_WEEKS EIA weeks (_rz)."""
+    """Each oil feature scored against its own last ROLLING_Z_WEEKS weeks, to follow drift (_rz)."""
     # mean and standard deviation from earlier weeks only (shift(1)), at least
     # ROLLING_Z_MIN_WEEKS of them; nothing is clipped
     past = oil.shift(1).rolling(ROLLING_Z_WEEKS, min_periods=ROLLING_Z_MIN_WEEKS)
@@ -172,7 +172,7 @@ def business_days(name: str = "wti") -> pd.DatetimeIndex:
 
 
 def last_trading_days(days: pd.DatetimeIndex | None = None) -> pd.DataFrame:
-    """The last trading day of every WTI front-month contract."""
+    """The last trading day of every WTI contract, because prices can jump at expiry."""
     days = business_days() if days is None else days
     trading = pd.DatetimeIndex(sorted(days))
 
@@ -216,7 +216,7 @@ def expiry_next_week(week_index: pd.DatetimeIndex,
 # ---- 4. Past volatility and the splits ----
 
 def build_har_inputs(panel: pd.DataFrame, names: list[str] | None = None) -> pd.DataFrame:
-    """Past volatility over 1, 4 and 12 weeks, in logs (Corsi, 2009)."""
+    """Past volatility over 1, 4 and 12 weeks: volatility has a long memory (Corsi, 2009)."""
     names = dl.PRICE_NAMES if names is None else names
     columns = {}
     for name in names:
@@ -269,7 +269,7 @@ def fit_scaler(frame: pd.DataFrame, train_mask: pd.Series,
 
 
 def apply_scaler(frame: pd.DataFrame, params: pd.DataFrame) -> pd.DataFrame:
-    """Standardise features with a saved table of training means and deviations."""
+    """Standardise with a saved table of training means, for a feature added after step 2."""
     scaled = {}
     for _, row in params.iterrows():
         name, std = row["feature"], row["train_std"]
@@ -279,7 +279,7 @@ def apply_scaler(frame: pd.DataFrame, params: pd.DataFrame) -> pd.DataFrame:
 
 def fit_clip_limits(scaled: pd.DataFrame, train_mask: pd.Series,
                     percentiles: tuple[float, float] = CLIP_PERCENTILES) -> pd.DataFrame:
-    """The training percentile range used for the drift check and for clipping."""
+    """The training percentile range: a linear model must not extrapolate far beyond it."""
     low, high = percentiles
     train = scaled.loc[train_mask]
     return pd.DataFrame({
@@ -293,7 +293,7 @@ def fit_clip_limits(scaled: pd.DataFrame, train_mask: pd.Series,
 
 def drift_report(scaled: pd.DataFrame, splits: pd.Series, limits: pd.DataFrame,
                  threshold: float = DRIFT_FLAG_PCT) -> pd.DataFrame:
-    """Share of each period's values outside the training range, flagged above `threshold` %."""
+    """Share of each period outside the training range, to see which features drifted."""
     rows = []
     for _, limit in limits.iterrows():
         name = limit["feature"]
@@ -312,7 +312,7 @@ def drift_report(scaled: pd.DataFrame, splits: pd.Series, limits: pd.DataFrame,
 
 def apply_clipping(scaled: pd.DataFrame, limits: pd.DataFrame
                    ) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Clip each standardised feature to its training range."""
+    """Clip each feature to its training range, so one extreme week cannot drive a forecast."""
     clipped = scaled.copy()
     counts = []
     for _, limit in limits.iterrows():
@@ -332,12 +332,13 @@ def apply_clipping(scaled: pd.DataFrame, limits: pd.DataFrame
 def fit_pca(clipped: pd.DataFrame, train_mask: pd.Series,
             target: float = PCA_VARIANCE_TARGET,
             oil_features: list[str] | None = None):
-    """Lecture 11: PCA on the TRAINING rows of the oil-market features."""
+    """Lecture 11: PCA on the training rows, to turn 12 correlated features into a few."""
     from sklearn.decomposition import PCA
 
     oil_features = OIL_FEATURES if oil_features is None else oil_features
     columns = [f"{name}_z" for name in oil_features]
     model = PCA(random_state=RANDOM_STATE).fit(clipped.loc[train_mask, columns])
+    # the fewest components that keep the target share of the variance (Lecture 11)
     cumulative = np.cumsum(model.explained_variance_ratio_)
     n_target = int(np.searchsorted(cumulative, target) + 1)
     return model, n_target, columns
@@ -363,7 +364,7 @@ STABILITY_SEEDS = tuple(range(REGIME_STABILITY_SEEDS))
 def regime_inputs(frame: pd.DataFrame, train_mask: pd.Series,
                   columns: list[str] | None = None
                   ) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Standardise the mixture's inputs with TRAINING statistics."""
+    """Standardise the mixture's inputs on training rows, so neither dominates the distance."""
     columns = REGIME_INPUTS if columns is None else columns
     scaler, params = fit_standard_scaler(frame, train_mask, columns=columns)
     scaled = pd.DataFrame(scaler.transform(frame[columns]), index=frame.index,
@@ -389,6 +390,7 @@ def regime_bic_table(scaled: pd.DataFrame, train_mask: pd.Series,
                      "converged": bool(model.converged_)})
     table = pd.DataFrame(rows)
     best = table["bic"].min()
+    # a smaller K is preferred when its BIC is as good: fewer parameters, same fit
     table["bic_minus_best"] = (table["bic"] - best).round(2)
     chosen = int(table.loc[table["bic_minus_best"] <= margin, "k"].min())
     return table, chosen
@@ -396,7 +398,7 @@ def regime_bic_table(scaled: pd.DataFrame, train_mask: pd.Series,
 
 def fit_regimes(scaled: pd.DataFrame, train_mask: pd.Series, n_regimes: int,
                 random_state: int = RANDOM_STATE):
-    """Lecture 12: fit a K-regime mixture on TRAINING rows, ordered by calmness."""
+    """Lecture 12: a K-regime Gaussian mixture on training rows, ordered from calm to turbulent."""
     from sklearn.mixture import GaussianMixture
 
     model = GaussianMixture(n_components=n_regimes,
@@ -404,12 +406,13 @@ def fit_regimes(scaled: pd.DataFrame, train_mask: pd.Series, n_regimes: int,
                             n_init=REGIME_N_INIT, random_state=random_state)
     model.fit(scaled.loc[train_mask].to_numpy())
     # column 0 of the inputs is har_w
+    # EM numbers the regimes at random, so they are sorted by volatility: 0 is the calmest
     order = np.argsort(model.means_[:, 0])
     return model, order
 
 
 def regime_labels(model, order: np.ndarray, scaled: pd.DataFrame) -> pd.DataFrame:
-    """Regime probabilities and the most likely regime, for every week."""
+    """Regime probabilities and the most likely regime of every week, to split the results."""
     probabilities = model.predict_proba(scaled.to_numpy())[:, order]
     columns = {f"regime_p{i}": probabilities[:, i] for i in range(probabilities.shape[1])}
     frame = pd.DataFrame(columns, index=scaled.index)
@@ -420,7 +423,7 @@ def regime_labels(model, order: np.ndarray, scaled: pd.DataFrame) -> pd.DataFram
 def regime_stability_table(scaled: pd.DataFrame, train_mask: pd.Series,
                            k_values: tuple[int, ...] = REGIME_K_VALUES,
                            seeds: tuple[int, ...] = STABILITY_SEEDS) -> pd.DataFrame:
-    """Stability of every candidate K across seeds."""
+    """How often a week keeps its regime when the seed changes: unstable regimes mean nothing."""
     from sklearn.metrics import adjusted_rand_score
 
     rows = []
@@ -458,7 +461,7 @@ def choose_regime_count(bic_table: pd.DataFrame, stability_table: pd.DataFrame,
 # ---- 8. The feature table ----
 
 def read_panel(path=None) -> pd.DataFrame:
-    """The weekly panel written by `02_prepare_data`."""
+    """The weekly panel that data_loader.make_weekly_panel saved."""
     from .config import WEEKLY_PANEL_PATH
 
     path = require(WEEKLY_PANEL_PATH if path is None else path, 2)

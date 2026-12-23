@@ -124,6 +124,7 @@ def walk_forward(features: pd.DataFrame, period: str, columns: list[str],
         train_mask = training_mask(weeks, origin, horizon_weeks)
         check_training_rows(weeks, train_mask, origin, year, horizon_weeks)
 
+        # expanding window: every earlier week trains, as a forecaster would do in real time
         train = features.loc[train_mask].dropna(subset=columns + [target])
         predict = features.loc[weeks.year == year].dropna(subset=columns)
         if train.empty or predict.empty:
@@ -184,7 +185,7 @@ def assemble_forecasts(raw: pd.DataFrame, features: pd.DataFrame, model: str,
 
 
 def har_refits(data: dict) -> pd.DataFrame:
-    """HAR over the validation years: one row per yearly refit."""
+    """HAR over the validation years, one row per refit, to check the training boundaries."""
     _, diagnostics = walk_forward(data["features"], "validation", data["sets"]["har"],
                                   fit_predict_ols, last_week=data["last_week"])
     return diagnostics[["year", "origin", "n_train", "n_predict",
@@ -205,7 +206,7 @@ def check_refit_boundaries(diagnostics: pd.DataFrame) -> str:
 # ---- 3. Fit functions: OLS, Lasso and random forest ----
 
 def residual_variance(residuals: np.ndarray, n_params: int = 0) -> float:
-    """Variance of the residuals, corrected for the number of parameters fitted."""
+    """Variance of the log-scale errors, which the lognormal correction needs."""
     residuals = np.asarray(residuals, dtype="float64")
     residuals = residuals[np.isfinite(residuals)]
     denominator = max(len(residuals) - n_params, 1)
@@ -226,7 +227,7 @@ def fit_predict_ols(train, predict, columns, target):
 
 
 def make_lasso(alpha: float):
-    """A fit function for Lasso (Lecture 4) with a given penalty."""
+    """A fit function for the Lasso (Lecture 4), which can drop useless oil features."""
     def fit_predict(train, predict, columns, target):
         """Fit the Lasso on `train` and forecast `predict`."""
         from sklearn.linear_model import Lasso
@@ -244,7 +245,7 @@ def make_lasso(alpha: float):
 
 
 def make_random_forest(max_depth, min_samples_leaf: int, max_features: float):
-    """A fit function for a random forest (bagged trees, Lecture 6)."""
+    """A fit function for a random forest (Lecture 6), which can find thresholds a line misses."""
     def fit_predict(train, predict, columns, target):
         """Fit the forest on `train` and forecast `predict`."""
         from sklearn.ensemble import RandomForestRegressor
@@ -270,7 +271,7 @@ def make_random_forest(max_depth, min_samples_leaf: int, max_features: float):
 
 def garch_yearly_forecasts(daily_returns: pd.Series, weeks: pd.DatetimeIndex,
                            years: list[int]) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Weekly variance forecasts from a GARCH(1,1) refitted once a year."""
+    """Weekly variance from a GARCH(1,1) on daily returns, refitted yearly (Bollerslev, 1986)."""
     from arch import arch_model
 
     # returns in percent: the optimiser is unstable on decimal returns
@@ -338,7 +339,7 @@ def garch_yearly_forecasts(daily_returns: pd.Series, weeks: pd.DatetimeIndex,
 
 
 def fit_garch(data: dict) -> tuple[pd.DataFrame, str]:
-    """GARCH(1,1) refitted every year from the sample start."""
+    """GARCH(1,1) refitted every year from the start; the hybrids train on it."""
     features, periods = data["features"], data["periods"]
     first_year = features.index.min().year
     last_period_year = max(period_years(periods[-1], data["last_week"]))
@@ -384,7 +385,7 @@ def garch_frame(garch: pd.DataFrame, features: pd.DataFrame) -> pd.DataFrame:
 def harx_insample(features: pd.DataFrame, columns: list[str],
                   end: str, target: str = "y",
                   lags: int = NEWEY_WEST_LAGS) -> pd.DataFrame:
-    """In-sample OLS of the target on a feature set, with Newey-West errors."""
+    """In-sample OLS with Newey-West errors: are the oil signs those of theory?"""
     import statsmodels.api as sm
 
     sample = features.loc[:end].dropna(subset=columns + [target])
@@ -416,7 +417,7 @@ def fit_harx(data: dict) -> tuple[pd.DataFrame, str]:
 # ---- 5. Tuning on validation ----
 
 def allowed_periods(run_test: bool, run_final: bool) -> list[str]:
-    """The periods the gates in `config.py` allow."""
+    """The periods the gates in config.py allow, so no closed period is ever forecast."""
     periods = ["validation"]
     if run_test:
         periods.append("test")
@@ -427,7 +428,7 @@ def allowed_periods(run_test: bool, run_final: bool) -> list[str]:
 
 def validation_qlike(features: pd.DataFrame, columns: list[str], fit_predict,
                      target: str = "y", target_var: str = "y_var") -> float:
-    """QLIKE of one candidate model over the validation period."""
+    """QLIKE of one candidate on validation: the only number that chooses a setting."""
     from .evaluation import qlike
 
     raw, _ = walk_forward(features, "validation", columns, fit_predict, target=target)
@@ -534,12 +535,12 @@ LSTM_KEYS = ["look_back", "units"]
 
 
 def lasso_candidates() -> list[dict]:
-    """The Lasso grid."""
+    """The Lasso grid, from keeping every feature to dropping them all."""
     return [{"alpha": alpha} for alpha in LASSO_ALPHAS]
 
 
 def rf_candidates() -> list[dict]:
-    """The random-forest grid."""
+    """The random-forest grid, from shallow trees to fully grown ones."""
     return [{"max_depth": depth, "min_samples_leaf": leaf, "max_features": share}
             for depth in RF_MAX_DEPTH for leaf in RF_MIN_SAMPLES_LEAF for share in RF_MAX_FEATURES]
 
@@ -594,7 +595,7 @@ def tune_lasso(data: dict) -> tuple[pd.DataFrame, str]:
 
 def linear_forecasts(data: dict, lasso_tuning: pd.DataFrame,
                      garch: pd.DataFrame) -> pd.DataFrame:
-    """HAR, GARCH and the tuned Lasso models over every allowed period."""
+    """HAR, GARCH and the tuned Lasso over every allowed period, with no setting changed."""
     features, periods, last_week = data["features"], data["periods"], data["last_week"]
     frames = []
     for period in periods:
@@ -634,7 +635,7 @@ def rf_forecasts(data: dict, rf_tuning: pd.DataFrame) -> tuple[pd.DataFrame, dic
 
 
 def oob_table(rf_refits: dict) -> pd.DataFrame:
-    """Out-of-bag R-squared of each validation refit, by feature set."""
+    """Out-of-bag R-squared of each validation refit: a check that uses no forecast week."""
     oob = pd.concat([d.assign(feature_set=name) for (name, period), d in rf_refits.items()
                      if period == "validation"])
     return oob.pivot_table(index="year", columns="feature_set", values="oob_r2").round(3)
@@ -647,6 +648,7 @@ def add_garch_feature(data: dict, garch: pd.DataFrame) -> tuple[list[str], str]:
     # changes data["features"] in place
     features = data["features"]
     features["garch_log"] = garch.set_index("week")["garch_log"].reindex(features.index)
+    # scaled and clipped on training rows only, like the other features (Lecture 6)
     train_mask = features["split"] == "train"
     scaler_params = ft.fit_scaler(features, train_mask, columns=["garch_log"])
     scaled = ft.apply_scaler(features, scaler_params)
@@ -702,7 +704,7 @@ def hybrid_forecasts(data: dict, hybrid_columns: list[str], lasso_tuning: pd.Dat
 
 def make_sequences(frame: pd.DataFrame, columns: list[str], look_back: int
                    ) -> tuple[np.ndarray, pd.DatetimeIndex]:
-    """Turn the feature table into sequences of the last `look_back` weeks."""
+    """The last `look_back` weeks as one sequence per row, the input shape an LSTM needs."""
     values = frame[columns].to_numpy(dtype="float32")
     weeks = pd.DatetimeIndex(frame.index)
     if len(frame) < look_back:
@@ -747,6 +749,7 @@ def make_lstm(look_back: int, units: int, history: pd.DataFrame | None = None):
         if len(holdout_rows) < look_back or len(fit_rows) < look_back:
             raise ValueError("not enough training rows for this look-back")
 
+        # the network only learns what HAR misses: with so few rows it could not learn both
         har = LinearRegression().fit(fit_rows[har_columns], fit_rows[target])
 
         def har_prediction(rows):
@@ -786,6 +789,7 @@ def make_lstm(look_back: int, units: int, history: pd.DataFrame | None = None):
             holdout_corrections.append(model.predict(hold_x, verbose=0).ravel())
             n_weights = model.count_params()
 
+        # averaging the seeds keeps one lucky or unlucky start from deciding the forecast
         stacked = np.vstack(predictions)
         log_pred = pd.Series(
             har_prediction(predict_rows).to_numpy() + stacked.mean(axis=0),
@@ -814,12 +818,12 @@ def lstm_sets(sets: dict) -> dict:
 
 
 def lstm_candidates() -> list[dict]:
-    """The LSTM grid."""
+    """The LSTM grid, small because there are only a few hundred sequences."""
     return [{"look_back": look, "units": units} for look in LSTM_LOOK_BACK for units in LSTM_UNITS]
 
 
 def lstm_settings() -> str:
-    """The LSTM grid and fixed settings."""
+    """The LSTM grid and fixed settings as text, so the run log records them."""
     import tensorflow as tf
 
     # a fresh network is built for every seed, which TensorFlow reports as retracing

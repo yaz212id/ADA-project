@@ -1,0 +1,39 @@
+\begin{table}[htbp]
+\centering
+\small
+\caption{Backtest of the trading strategies, before costs unless stated.}
+\label{tab:backtest}
+\begin{tabular}{llrrrrrr}
+\toprule
+Period & Strategy & Return (\%) & Volatility (\%) & Sharpe & Sharpe, 10 bp costs & Max drawdown (\%) & Turnover \\
+\midrule
+test & Buy and hold & 7.700 & 57.288 & 0.390 & 0.389 & -75.820 & 0.003 \\
+ & Mean-variance, last week's variance & 4.540 & 53.387 & 0.351 & 0.303 & -68.326 & 0.492 \\
+ & Volatility target, last week's variance & 7.140 & 49.398 & 0.383 & 0.340 & -62.075 & 0.411 \\
+ & Mean-variance, HAR & 3.690 & 43.025 & 0.301 & 0.283 & -67.566 & 0.156 \\
+ & Volatility target, HAR & 5.815 & 40.642 & 0.340 & 0.329 & -65.453 & 0.088 \\
+ & Mean-variance, GARCH(1,1) & 1.957 & 42.964 & 0.262 & 0.243 & -67.579 & 0.160 \\
+ & Volatility target, GARCH(1,1) & 2.916 & 37.991 & 0.266 & 0.254 & -60.919 & 0.086 \\
+ & Mean-variance, LSTM, past volatility & 0.130 & 38.303 & 0.199 & 0.180 & -66.668 & 0.140 \\
+ & Volatility target, LSTM, past volatility & 4.985 & 38.371 & 0.317 & 0.307 & -64.249 & 0.076 \\
+ & Mean-variance, Random forest + oil data & 3.209 & 44.090 & 0.293 & 0.274 & -65.432 & 0.162 \\
+ & Volatility target, Random forest + oil data & 6.300 & 42.262 & 0.351 & 0.341 & -65.002 & 0.085 \\
+ & Volatility-scaled momentum, GARCH(1,1) & -6.288 & 38.017 & 0.015 & -0.016 & -68.242 & 0.226 \\
+ & Out of the market in turbulent weeks & 5.549 & 34.448 & 0.326 & 0.271 & -50.895 & 0.367 \\
+\midrule
+final & Buy and hold & 22.139 & 51.867 & 0.632 & 0.631 & -38.329 & 0.011 \\
+ & Mean-variance, last week's variance & 42.242 & 71.199 & 0.788 & 0.752 & -44.289 & 0.506 \\
+ & Volatility target, last week's variance & 31.971 & 61.227 & 0.719 & 0.686 & -39.521 & 0.403 \\
+ & Mean-variance, HAR & 16.836 & 48.026 & 0.545 & 0.525 & -39.338 & 0.191 \\
+ & Volatility target, HAR & 18.418 & 45.101 & 0.585 & 0.572 & -33.620 & 0.108 \\
+ & Mean-variance, GARCH(1,1) & 17.052 & 52.515 & 0.536 & 0.516 & -40.733 & 0.208 \\
+ & Volatility target, GARCH(1,1) & 17.971 & 47.250 & 0.567 & 0.555 & -34.178 & 0.113 \\
+ & Mean-variance, LSTM, past volatility & 21.433 & 53.638 & 0.603 & 0.584 & -39.833 & 0.198 \\
+ & Volatility target, LSTM, past volatility & 20.384 & 47.970 & 0.608 & 0.596 & -33.581 & 0.108 \\
+ & Mean-variance, Random forest + oil data & 9.231 & 45.181 & 0.409 & 0.388 & -39.265 & 0.185 \\
+ & Volatility target, Random forest + oil data & 15.218 & 43.561 & 0.529 & 0.517 & -31.922 & 0.101 \\
+ & Volatility-scaled momentum, GARCH(1,1) & -17.995 & 47.387 & -0.150 & -0.172 & -60.034 & 0.197 \\
+ & Out of the market in turbulent weeks & 27.206 & 45.228 & 0.744 & 0.716 & -29.009 & 0.242 \\
+\bottomrule
+\end{tabular}
+\end{table}

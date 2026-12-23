@@ -1,0 +1,46 @@
+\begin{table}[htbp]
+\centering
+\small
+\caption{Diebold-Mariano tests on QLIKE by period (weeks: validation 209, test 312, final 95); a small p means the model beats the one it is tested against.}
+\label{tab:dm_tests}
+\begin{tabular}{lllrrr}
+\toprule
+Period & Model & Against & Loss difference & DM statistic & p, one-sided \\
+\midrule
+validation & Lasso + oil data & Lasso, past volatility & 0.005 & 0.814 & 0.792 \\
+ & Lasso + oil factors (PCA) & Lasso, past volatility & 0.007 & 0.984 & 0.837 \\
+ & Random forest + oil data & Random forest, past volatility & 0.015 & 1.918 & 0.972 \\
+ & Random forest + oil factors (PCA) & Random forest, past volatility & 0.013 & 2.461 & 0.993 \\
+ & LSTM + oil factors (PCA) & LSTM, past volatility & -0.003 & -0.414 & 0.339 \\
+ & Random forest, past volatility & HAR & -0.011 & -0.948 & 0.172 \\
+ & Random forest, past volatility & GARCH(1,1) & -0.005 & -0.415 & 0.339 \\
+ & Lasso + oil data + GARCH & Lasso + oil data & -0.001 & -0.103 & 0.459 \\
+ & Lasso + oil data + GARCH & GARCH(1,1) & 0.011 & 1.354 & 0.912 \\
+ & Random forest + oil data + GARCH & Random forest + oil data & -0.004 & -0.629 & 0.265 \\
+ & Random forest + oil data + GARCH & GARCH(1,1) & 0.007 & 0.661 & 0.746 \\
+\midrule
+test & Lasso + oil data & Lasso, past volatility & 0.071 & 1.020 & 0.846 \\
+ & Lasso + oil factors (PCA) & Lasso, past volatility & 0.071 & 1.031 & 0.849 \\
+ & Random forest + oil data & Random forest, past volatility & 0.060 & 1.342 & 0.910 \\
+ & Random forest + oil factors (PCA) & Random forest, past volatility & 0.032 & 1.023 & 0.847 \\
+ & LSTM + oil factors (PCA) & LSTM, past volatility & 0.004 & 0.127 & 0.551 \\
+ & GARCH(1,1) & HAR & -0.148 & -1.046 & 0.148 \\
+ & Lasso + oil data + GARCH & Lasso + oil data & -0.052 & -1.076 & 0.141 \\
+ & Lasso + oil data + GARCH & GARCH(1,1) & 0.193 & 1.003 & 0.842 \\
+ & Random forest + oil data + GARCH & Random forest + oil data & 0.057 & 1.190 & 0.883 \\
+ & Random forest + oil data + GARCH & GARCH(1,1) & 0.263 & 1.081 & 0.860 \\
+\midrule
+final & Lasso + oil data & Lasso, past volatility & 0.000 & 0.031 & 0.512 \\
+ & Lasso + oil factors (PCA) & Lasso, past volatility & -0.001 & -0.069 & 0.472 \\
+ & Random forest + oil data & Random forest, past volatility & -0.013 & -0.947 & 0.172 \\
+ & Random forest + oil factors (PCA) & Random forest, past volatility & 0.001 & 0.071 & 0.528 \\
+ & LSTM + oil factors (PCA) & LSTM, past volatility & 0.001 & 0.056 & 0.522 \\
+ & Random forest + oil data & HAR & -0.045 & -1.519 & 0.064 \\
+ & Random forest + oil data & GARCH(1,1) & -0.032 & -1.045 & 0.148 \\
+ & Lasso + oil data + GARCH & Lasso + oil data & -0.001 & -0.105 & 0.458 \\
+ & Lasso + oil data + GARCH & GARCH(1,1) & 0.008 & 0.764 & 0.778 \\
+ & Random forest + oil data + GARCH & Random forest + oil data & 0.016 & 1.066 & 0.857 \\
+ & Random forest + oil data + GARCH & GARCH(1,1) & -0.016 & -0.964 & 0.168 \\
+\bottomrule
+\end{tabular}
+\end{table}

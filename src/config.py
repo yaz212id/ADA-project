@@ -30,13 +30,17 @@ WEEKLY_PANEL_PATH = PROCESSED_DIR / "weekly_panel.csv"
 # Also written by step 2 (derived from the prices, so also NOT committed)
 FEATURES_PATH = PROCESSED_DIR / "features.csv"
 
-# Outputs read by notebooks/report.ipynb and the paper
+# Outputs read by notebooks/report.ipynb: the results in tables/, and the tables that
+# document how they were obtained in tables/supporting/
 RESULTS_DIR = ROOT / "results"
 FIGURES_DIR = RESULTS_DIR / "figures"
 TABLES_DIR = RESULTS_DIR / "tables"
-FEATURE_DRIFT_PATH = TABLES_DIR / "feature_drift.csv"
-SAMPLE_SPLITS_PATH = TABLES_DIR / "sample_splits.csv"
-REGIME_SELECTION_PATH = TABLES_DIR / "regime_selection.csv"
+SUPPORTING_DIR = TABLES_DIR / "supporting"
+FEATURE_DRIFT_PATH = SUPPORTING_DIR / "feature_drift.csv"
+SAMPLE_SPLITS_PATH = SUPPORTING_DIR / "sample_splits.csv"
+REGIME_SELECTION_PATH = SUPPORTING_DIR / "regime_selection.csv"
+# The LaTeX tables of the paper, written by step 5
+PAPER_TABLES_DIR = ROOT / "paper" / "tables"
 
 # Sample definition. The end date is fixed so that results do not change
 # when EIA publishes new weeks. 2026-10-30 is a Friday (end of an EIA week).
@@ -56,8 +60,8 @@ TRAIN_END = "2014-12-31"   # train:      modelling sample start - 2014
 VALID_END = "2018-12-31"   # validation: 2015 - 2018
 TEST_END = "2024-12-31"    # test:       2019 - 2024, final: 2025 - last week with a target
 
-# Step 4 looks at each period once. The gates below keep the test and the final
-# hold-out closed until the validation work is finished and committed.
+# Step 4 looks at each period once. The gates below kept the test and the final hold-out
+# closed until the earlier work was committed; they were opened one after the other.
 RUN_TEST = True
 RUN_FINAL = True
 
@@ -313,16 +317,19 @@ ANALYSIS_PLAN_PATH = RESULTS_DIR / "analysis_plan.md"
 # The amendment of 2026-12-20, written before the test period was opened.
 AMENDMENT_PATH = RESULTS_DIR / "analysis_plan_amendment.md"
 # Result tables written by steps 3 and 4. They hold no prices, so they are committed.
-TUNING_VALIDATION_PATH = TABLES_DIR / "tuning_validation.csv"
+TUNING_VALIDATION_PATH = SUPPORTING_DIR / "tuning_validation.csv"
 HARX_INSAMPLE_PATH = TABLES_DIR / "harx_insample.csv"
-QLIKE_FLOOR_PATH = TABLES_DIR / "qlike_floor.csv"
+QLIKE_FLOOR_PATH = SUPPORTING_DIR / "qlike_floor.csv"
+# one file for all periods, with the period in the first column
+LOSSES_PATH = TABLES_DIR / "losses.csv"
+DM_TESTS_PATH = TABLES_DIR / "dm_tests.csv"
+REGIME_LOSSES_PATH = TABLES_DIR / "losses_by_regime.csv"
+MZ_REGRESSIONS_PATH = SUPPORTING_DIR / "mz_regressions.csv"
 IMPROVEMENTS_PATH = TABLES_DIR / "improvements_validation.csv"
 ROBUSTNESS_PATH = TABLES_DIR / "robustness.csv"
 SELECTED_MODEL_PATH = TABLES_DIR / "selected_model.csv"
 BACKTEST_PATH = TABLES_DIR / "backtest.csv"
 BACKTEST_RETURNS_PATH = PROCESSED_DIR / "backtest_returns.csv"
-# Written by step 5: the methods used, with their source.
-METHODS_PATH = TABLES_DIR / "methods.csv"
 
 # Figures for the paper and the slides, as PNG at print resolution (300 dpi).
 # Okabe-Ito colours stay distinguishable for colour-blind readers.
@@ -338,35 +345,86 @@ PERIOD_SHADES = {"train": "#FFFFFF", "validation": "#E5F0F8",
 FIGURE_FULL_VS_BASE = [("Lasso / full", "Lasso / base"),
                        ("RandomForest / full", "RandomForest / base"),
                        ("LSTM / full_pca", "LSTM / base")]
-# Every file of results/ the report reads: the step that writes it and the gate it needs,
-# if any. Step 5 refuses any other file there.
-GATE_OF_PERIOD = {"validation": None, "test": "RUN_TEST", "final": "RUN_FINAL"}
-OUTPUTS = {"sample_splits.csv": (2, None), "feature_drift.csv": (2, None),
-           "regime_selection.csv": (2, None),
-           "harx_insample.csv": (3, None), "tuning_validation.csv": (3, None),
-           "qlike_floor.csv": (4, None), "improvements_validation.csv": (4, None),
-           "selected_model.csv": (4, "RUN_TEST"), "robustness.csv": (4, "RUN_TEST"),
-           "backtest.csv": (4, "RUN_FINAL"), "methods.csv": (5, None),
-           **{f"{name}_{period}.csv": (4, gate) for period, gate in GATE_OF_PERIOD.items()
-              for name in ("losses_main", "losses_by_regime", "dm_tests",
-                           "mz_regressions")},
-           **{f"tab_losses_main_{period}.tex": (5, gate)
-              for period, gate in GATE_OF_PERIOD.items()},
+# Every output file: the step that writes it and the gate it needs, if any. The .csv files
+# are in results/tables/, the .tex files in paper/tables/ and the figures in
+# results/figures/. Step 5 checks that results/ holds these files and no other.
+OUTPUTS = {"losses.csv": (4, None), "dm_tests.csv": (4, None),
+           "losses_by_regime.csv": (4, None), "harx_insample.csv": (3, None),
+           "improvements_validation.csv": (4, None), "robustness.csv": (4, "RUN_TEST"),
+           "selected_model.csv": (4, "RUN_TEST"), "backtest.csv": (4, "RUN_FINAL"),
+           "supporting/sample_splits.csv": (2, None),
+           "supporting/tuning_validation.csv": (3, None),
+           "supporting/mz_regressions.csv": (4, None),
+           "supporting/regime_selection.csv": (2, None),
+           "supporting/feature_drift.csv": (2, None),
+           "supporting/qlike_floor.csv": (4, None),
+           "sample_splits.tex": (5, None), "methods.tex": (5, None),
+           "losses.tex": (5, None), "dm_tests.tex": (5, None),
+           "robustness.tex": (5, "RUN_TEST"), "backtest.tex": (5, "RUN_FINAL"),
            "fig1_wti_volatility": (5, None), "fig2_inventories": (5, None),
            "fig3_harx": (5, None), "fig4_qlike_vs_har": (5, None),
            "fig5_full_minus_base": (5, None), "fig6_backtest": (5, "RUN_FINAL")}
 
-# Backtest strategies drawn in figure 6, matched by the start of their name.
+# Backtest strategies drawn in figure 6, matched by the start of their name. GARCH was
+# added to the figure after the results were seen, because it is the selected model; the
+# backtest itself always included it.
 FIGURE_BACKTEST_STRATEGIES = ("buy and hold",
-                              "vol target, HAR", "vol target, best base",
-                              "vol target, best full",
-                              "mean-variance (L13), HAR", "mean-variance (L13), best base",
+                              "vol target, HAR", "vol target, GARCH",
+                              "vol target, best base", "vol target, best full",
+                              "mean-variance (L13), HAR", "mean-variance (L13), GARCH",
+                              "mean-variance (L13), best base",
                               "mean-variance (L13), best full")
 
+# Decimals in the LaTeX tables; the CSV files keep every digit.
+TABLE_DIGITS = 3
 
-def period_table_path(name: str, period: str):
-    """Path of a per-period evaluation table, e.g. losses_main_validation.csv."""
-    return TABLES_DIR / f"{name}_{period}.csv"
+# How results are shown. The CSV files keep the short labels the code uses; the figures,
+# the LaTeX tables and the printed results use these names.
+DISPLAY_NAMES = {
+    "HAR / har": "HAR",
+    "GARCH / garch": "GARCH(1,1)",
+    "Lasso / base": "Lasso, past volatility",
+    "Lasso / full": "Lasso + oil data",
+    "Lasso / full_pca": "Lasso + oil factors (PCA)",
+    "RandomForest / base": "Random forest, past volatility",
+    "RandomForest / full": "Random forest + oil data",
+    "RandomForest / full_pca": "Random forest + oil factors (PCA)",
+    "LSTM / base": "LSTM, past volatility",
+    "LSTM / full_pca": "LSTM + oil factors (PCA)",
+    "Lasso-hybrid / hybrid": "Lasso + oil data + GARCH",
+    "RF-hybrid / hybrid": "Random forest + oil data + GARCH",
+}
+FAMILY_NAMES = {"Lasso": "Lasso", "RandomForest": "Random forest", "LSTM": "LSTM",
+                "average": "Average"}
+
+# The features in words, in three groups: figure 3 colours them by group.
+FEATURE_GROUPS = {
+    "past volatility": {"har_w": "past week volatility", "har_m": "past month volatility",
+                        "har_q": "past quarter volatility"},
+    "futures expiry": {"expiry_next_week": "futures contract expires next week"},
+    "oil data": {
+        "crude_surprise": "crude stock change vs usual",
+        "gasoline_surprise": "gasoline stock change vs usual",
+        "distillate_surprise": "distillate stock change vs usual",
+        "crude_deviation": "crude stocks vs 5-year norm",
+        "gasoline_deviation": "gasoline stocks vs 5-year norm",
+        "distillate_deviation": "distillate stocks vs 5-year norm",
+        "cushing_change": "change in Cushing stocks",
+        "spr_change": "change in strategic reserve",
+        "production_change": "4-week change in production",
+        "utilization_surprise": "refinery utilisation vs usual",
+        "net_imports_change": "4-week change in net imports",
+        "demand_change": "yearly change in demand",
+    },
+}
+FEATURE_NAMES = {name: text for group in FEATURE_GROUPS.values() for name, text in group.items()}
+
+# The three volatility regimes of step 2, from regime 0 (the calmest) upwards.
+REGIME_NAMES = ("calm", "normal", "turbulent")
+
+# The groups of models in figure 4, by what each model is given.
+INPUT_GROUPS = {"benchmarks": ("har", "garch"), "past volatility only": ("base",),
+                "with oil data": ("full", "full_pca"), "hybrid (oil data + GARCH)": ("hybrid",)}
 
 
 def split_bounds() -> dict[str, tuple[str | None, str | None]]:

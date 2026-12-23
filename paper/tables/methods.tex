@@ -1,0 +1,31 @@
+\begin{table}[htbp]
+\centering
+\small
+\caption{Methods, the code of each and its source.}
+\label{tab:methods}
+\begin{tabular}{lll}
+\toprule
+Method & Code & Source \\
+\midrule
+OLS regression (the HAR benchmark and HAR-X) & models.fit\_predict\_ols & Lecture 4 \\
+Lasso (L1 penalty) & models.make\_lasso & Lecture 4 \\
+time-ordered train / validation / test split, tuning on validation & models.tune & Lecture 4 \\
+MSE and R-squared & evaluation.mse, evaluation.r2\_variance & Lecture 4 \\
+standardisation fitted on training rows & features.fit\_standard\_scaler & Lecture 6 \\
+random forest & models.make\_random\_forest & Lecture 6 \\
+LSTM with dropout, L2 and early stopping (Keras) & models.make\_lstm & Lectures 7-8 \\
+principal component analysis & features.fit\_pca & Lecture 11 \\
+Gaussian mixture by EM, BIC & features.fit\_regimes & Lecture 12 \\
+mean-variance weight in the backtest & evaluation.mean\_variance\_weights & Lecture 13 \\
+weekly realised variance from daily returns & data\_loader.weekly\_price\_vars & Andersen, Bollerslev, Diebold and Labys (2003) \\
+HAR model (1-, 4- and 12-week volatility) & features.build\_har\_inputs & Corsi (2009) \\
+GARCH(1,1) with Student-t errors & models.garch\_yearly\_forecasts & Bollerslev (1986) \\
+QLIKE loss & evaluation.qlike & Patton (2011) \\
+lognormal mean correction & models.to\_variance & lognormal distribution \\
+Mincer-Zarnowitz regression & evaluation.mincer\_zarnowitz & Mincer and Zarnowitz (1969) \\
+Diebold-Mariano test & evaluation.diebold\_mariano & Diebold and Mariano (1995) \\
+Newey-West variance & evaluation.newey\_west\_variance & Newey and West (1987) \\
+volatility targeting & evaluation.vol\_target\_weights & Moreira and Muir (2017) \\
+\bottomrule
+\end{tabular}
+\end{table}

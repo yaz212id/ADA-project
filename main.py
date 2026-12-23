@@ -2,12 +2,12 @@
 
 The project runs in five steps, told below in the order they happen, then prints the results:
 
-    python main.py            every step, in order (about 30 minutes)
+    python main.py            every step, in order (about 45 minutes)
     python main.py --fast     the same, reusing the settings already chosen on validation
     python main.py --step 3   one step alone
     python main.py --from 2   from step 2 to the end
 
-The test and final periods stay closed until RUN_TEST and RUN_FINAL are set to True in
+The test and final periods are used only when RUN_TEST and RUN_FINAL are True in
 src/config.py.
 """
 from __future__ import annotations
@@ -133,8 +133,8 @@ def main(argv: list[str] | None = None) -> None:
     # checked before anything is imported, so a missing package costs one line, not a traceback
     missing = missing_packages()
     if missing:
-        sys.exit(f"Missing package(s): {', '.join(missing)}. Run `bash run.sh`, or "
-                 "`pip install -r requirements.txt` inside the environment.")
+        sys.exit(f"Missing package(s): {', '.join(missing)}. Activate the environment "
+                 "(see the README), then run `pip install -r requirements.txt`.")
     # progress lines appear as they are printed, also when the output goes to a file
     sys.stdout.reconfigure(line_buffering=True)
     from src.data_loader import DataSourceError

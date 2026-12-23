@@ -11,9 +11,11 @@ runs a self-test on simulated data.
 from __future__ import annotations
 
 import importlib
+import re
 import subprocess
 import sys
 import textwrap
+from functools import partial
 from pathlib import Path
 
 import matplotlib.pyplot as plt
@@ -22,23 +24,25 @@ import pandas as pd
 from matplotlib.ticker import FuncFormatter
 from scipy import stats
 
+from . import config
 from . import features as ft
 from . import models as md
 from .config import (ADOPTED_FEATURE_SETS, BACKTEST_COSTS_BP, BACKTEST_MAX_LEVERAGE,
                      BACKTEST_MOMENTUM_WEEKS, BACKTEST_PATH, BACKTEST_RETURNS_PATH,
                      BACKTEST_ROLLING_WEEKS, BASIS_POINT, CLIP_PERCENTILES, CORE_FEATURES,
-                     DAILY_RETURNS_PATH, DAYS_PER_CALENDAR_WEEK, DAYS_PER_WEEK,
-                     FEATURES_PATH, FIGURES_DIR, FIGURE_BACKTEST_STRATEGIES,
-                     FIGURE_COLOURS, FIGURE_DPI, FIGURE_FORMATS, FIGURE_FULL_VS_BASE,
-                     FORECASTS_LINEAR_PATH, FORECASTS_LSTM_PATH, FORECASTS_RF_PATH,
-                     IMPROVEMENTS_PATH, IMPROVEMENT_HORIZON_WEEKS, METHODS_PATH,
-                     MODEL_SIMPLICITY, NEGATIVE_PRICE_WEEK, NEWEY_WEST_LAGS, OIL_FEATURES,
-                     OUTPUTS, PERCENT, PERIOD_SHADES, QLIKE_FLOOR_PATH, ROBUSTNESS_MODELS,
-                     ROBUSTNESS_PATH, ROOT, SEASONAL_YEARS, SELECTED_MODEL_PATH,
-                     SELECTION_TOLERANCE, SIGNIFICANCE_LEVEL, SPLIT_NAMES, TABLES_DIR,
-                     TRAIN_END, TUNING_VALIDATION_PATH, VALID_END, VARIANCE_TO_ANNUAL_PCT2,
-                     WEEKLY_PANEL_PATH, WEEKS_PER_YEAR, feature_sets, period_table_path,
-                     period_years, split_bounds)
+                     DAILY_RETURNS_PATH, DAYS_PER_CALENDAR_WEEK, DAYS_PER_WEEK, DISPLAY_NAMES,
+                     DM_TESTS_PATH, FAMILY_NAMES, FEATURES_PATH, FEATURE_GROUPS, FEATURE_NAMES,
+                     FIGURES_DIR, FIGURE_BACKTEST_STRATEGIES, FIGURE_COLOURS, FIGURE_DPI,
+                     FIGURE_FORMATS, FIGURE_FULL_VS_BASE, FORECASTS_LINEAR_PATH,
+                     FORECASTS_LSTM_PATH, FORECASTS_RF_PATH, HARX_INSAMPLE_PATH, IMPROVEMENTS_PATH,
+                     IMPROVEMENT_HORIZON_WEEKS, INPUT_GROUPS, LOSSES_PATH, MODEL_SIMPLICITY,
+                     MZ_REGRESSIONS_PATH, NEGATIVE_PRICE_WEEK, NEWEY_WEST_LAGS, OIL_FEATURES,
+                     OUTPUTS, PAPER_TABLES_DIR, PERCENT, PERIOD_SHADES, QLIKE_FLOOR_PATH,
+                     REGIME_LOSSES_PATH, REGIME_NAMES, ROBUSTNESS_MODELS, ROBUSTNESS_PATH, ROOT,
+                     SAMPLE_SPLITS_PATH, SEASONAL_YEARS, SELECTED_MODEL_PATH, SELECTION_TOLERANCE,
+                     SIGNIFICANCE_LEVEL, SPLIT_NAMES, TABLES_DIR, TABLE_DIGITS, TRAIN_END,
+                     TUNING_VALIDATION_PATH, VALID_END, VARIANCE_TO_ANNUAL_PCT2, WEEKLY_PANEL_PATH,
+                     WEEKS_PER_YEAR, feature_sets, period_years, split_bounds)
 from .data_loader import read_series, require, save_csv
 
 
@@ -86,7 +90,7 @@ def _check_variance_inputs(rv, h, names: tuple[str, str] = ("rv", "h")
 
 
 def qlike_losses(rv, h) -> np.ndarray:
-    """QLIKE loss of each week, `rv/h - ln(rv/h) - 1`."""
+    """QLIKE of each week, rv/h - ln(rv/h) - 1: robust to a noisy variance proxy (Patton, 2011)."""
     rv_values, h_values = _check_variance_inputs(rv, h)
     ratio = rv_values / h_values
     return ratio - np.log(ratio) - 1
@@ -98,20 +102,20 @@ def qlike(rv, h) -> float:
 
 
 def perfect_forecast_qlike(n_returns: int) -> float:
-    """Expected QLIKE of a forecast equal to the true variance, from a noisy proxy."""
+    """Expected QLIKE of the true variance: the noise floor no forecast can go below."""
     from scipy.special import digamma
 
     return float(np.log(n_returns / 2) - digamma(n_returns / 2))
 
 
 def mse(rv, h) -> float:
-    """Mean squared error on the variance scale, `mean((rv - h)^2)`."""
+    """Mean squared error on the variance scale (Lecture 4), a second loss next to QLIKE."""
     rv_values, h_values = _check_variance_inputs(rv, h)
     return float(np.mean((rv_values - h_values) ** 2))
 
 
 def r2_variance(rv, h) -> float:
-    """R-squared on the variance scale, `1 - MSE / var(rv)`."""
+    """R-squared on the variance scale (Lecture 4): the share of the variance explained."""
     rv_values, h_values = _check_variance_inputs(rv, h)
     denominator = np.mean((rv_values - rv_values.mean()) ** 2)
     return float(1 - np.mean((rv_values - h_values) ** 2) / denominator)
@@ -122,6 +126,7 @@ def r2_variance(rv, h) -> float:
 def newey_west_variance(values, lags: int) -> float:
     """Long-run variance of a series, allowing for autocorrelation (Newey & West, 1987)."""
     values = np.asarray(values, dtype="float64")
+    # autocovariances with Bartlett weights, which keep the estimate from going negative
     centred = values - values.mean()
     n = len(centred)
     total = float(np.dot(centred, centred) / n)
@@ -132,7 +137,7 @@ def newey_west_variance(values, lags: int) -> float:
 
 
 def diebold_mariano(rv, h_model, h_against, lags: int = NEWEY_WEST_LAGS) -> dict:
-    """One-sided Diebold-Mariano test on QLIKE losses: is `h_model` better?"""
+    """One-sided test on QLIKE losses: is `h_model` better? (Diebold & Mariano, 1995)"""
     from scipy import stats
 
     # keep only the weeks where all three exist, so both losses pair the same weeks
@@ -149,6 +154,7 @@ def diebold_mariano(rv, h_model, h_against, lags: int = NEWEY_WEST_LAGS) -> dict
     loss_model = qlike_losses(rv, h_model)
     loss_against = qlike_losses(rv, h_against)
 
+    # weekly losses are autocorrelated, so their mean needs a Newey-West variance (1987)
     difference = loss_model - loss_against
     n = len(difference)
     variance = newey_west_variance(difference, lags)
@@ -165,7 +171,7 @@ def diebold_mariano(rv, h_model, h_against, lags: int = NEWEY_WEST_LAGS) -> dict
 
 
 def mincer_zarnowitz(rv, h, lags: int = NEWEY_WEST_LAGS) -> pd.DataFrame:
-    """Regress rv = a + b*h by OLS and GLS; the joint test a = 0, b = 1 uses Newey-West."""
+    """Regress rv = a + b*h: an unbiased forecast has a = 0, b = 1 (Mincer & Zarnowitz, 1969)."""
     import statsmodels.api as sm  # imported here so the self-test starts fast
 
     rv_values, h_values = _check_variance_inputs(rv, h)
@@ -209,7 +215,7 @@ def mincer_zarnowitz(rv, h, lags: int = NEWEY_WEST_LAGS) -> pd.DataFrame:
 
 
 def compare_forecasts(rv, forecasts: dict[str, object]) -> pd.DataFrame:
-    """Score several forecasts of the same target, best QLIKE first."""
+    """Score several forecasts of the same target; the self-test ranks known cases with it."""
     rows = []
     for name, h in forecasts.items():
         try:
@@ -259,7 +265,7 @@ def load_forecasts(features: pd.DataFrame) -> tuple[pd.DataFrame, str]:
 
 
 def balanced(frame: pd.DataFrame) -> pd.DataFrame:
-    """Long-format forecasts restricted to the weeks every model (`label`) shares."""
+    """The weeks every model shares, so no model is scored on easier weeks than another."""
     counts = frame.groupby("week")["label"].nunique()
     weeks = counts.index[counts == frame["label"].nunique()]
     return frame[frame["week"].isin(weeks)]
@@ -281,6 +287,11 @@ def _period_frames(forecasts: pd.DataFrame, periods: list[str], balance: bool = 
             yield period, frame
 
 
+def save_by_period(tables: dict, path: Path) -> None:
+    """Write one table for all periods, the period first, so they can be compared in one file."""
+    save_csv(pd.concat(tables, names=["period"]).reset_index(level="period"), path, index=False)
+
+
 # ---- 4. Loss tables ----
 
 def main_table(frame: pd.DataFrame) -> pd.DataFrame:
@@ -298,6 +309,9 @@ def main_table(frame: pd.DataFrame) -> pd.DataFrame:
             benchmark_loss = qlike_losses(actual, pivot[BENCHMARK])
             row["qlike_vs_har"] = row["qlike"] / float(benchmark_loss.mean())
             row["beats_har_pct"] = 100 * float((loss < benchmark_loss).mean())
+            # MSE in %^2 has no natural scale, so it is also given relative to HAR's
+            row["mse_vs_har"] = row["mse_annual_pct2"] / mse(
+                actual * VARIANCE_TO_ANNUAL_PCT2, pivot[BENCHMARK] * VARIANCE_TO_ANNUAL_PCT2)
         rows.append(row)
     return pd.DataFrame(rows).sort_values("qlike").reset_index(drop=True)
 
@@ -307,20 +321,18 @@ def evaluate_main(forecasts: pd.DataFrame, periods: list[str]) -> dict:
     tables = {}
     for period, frame in _period_frames(forecasts, periods, balance=False):
         tables[period] = main_table(frame)
-        tables[period].to_csv(period_table_path("losses_main", period), index=False)
+    save_by_period(tables, LOSSES_PATH)
     return tables
 
 
 def check_saved_losses(forecasts: pd.DataFrame, periods: list[str]) -> str:
     """Recompute the main loss table from the forecast files, apart from main_table."""
     columns = ["n_weeks", "qlike", "mse_annual_pct2", "r2_variance", "qlike_vs_har",
-               "beats_har_pct"]
+               "beats_har_pct", "mse_vs_har"]
     gaps = []
+    saved_tables = period_tables(LOSSES_PATH)
     for period in periods:
-        path = period_table_path("losses_main", period)
-        if not path.exists():
-            continue
-        saved = pd.read_csv(path).set_index("label")
+        saved = saved_tables[period].set_index("label")
         rows = forecasts[forecasts["split"] == period]
         h = rows.pivot_table(index="week", columns="label", values="var_pred").dropna()
         rv = rows.groupby("week")["y_var"].first().loc[h.index]
@@ -333,6 +345,7 @@ def check_saved_losses(forecasts: pd.DataFrame, periods: list[str]) -> str:
             "beats_har_pct": PERCENT * np.mean(qlike_losses(rv, h[label]) < har_loss),
         } for label in h.columns}).T
         again["qlike_vs_har"] = again["qlike"] / again.loc[BENCHMARK, "qlike"]
+        again["mse_vs_har"] = again["mse_annual_pct2"] / again.loc[BENCHMARK, "mse_annual_pct2"]
         if set(again.index) != set(saved.index):
             raise AssertionError(f"{period}: the saved table has other models")
         relative = ((again[columns].astype(float) - saved.loc[again.index, columns])
@@ -370,8 +383,19 @@ def regime_tables(forecasts: pd.DataFrame, periods: list[str]) -> dict:
                  "qlike": qlike(group["y_var"], group["var_pred"])}
                 for (label, regime), group in frame.groupby(["label", "regime"])]
         tables[period] = pd.DataFrame(rows)
-        tables[period].to_csv(period_table_path("losses_by_regime", period), index=False)
+    save_by_period({period: regimes_side_by_side(table) for period, table in tables.items()},
+                   REGIME_LOSSES_PATH)
     return tables
+
+
+def regimes_side_by_side(table: pd.DataFrame) -> pd.DataFrame:
+    """The regime QLIKEs with one row per model, so the regimes can be read side by side."""
+    wide = table.pivot(index="label", columns="regime", values=["qlike", "n_weeks"])
+    regimes = list(wide["qlike"].columns)
+    if regimes != list(range(len(REGIME_NAMES))):
+        raise AssertionError(f"regimes {regimes} do not match {REGIME_NAMES}")
+    weeks = wide["n_weeks"].astype(int).set_axis([f"{name}_weeks" for name in REGIME_NAMES], axis=1)
+    return wide["qlike"].set_axis(list(REGIME_NAMES), axis=1).join(weeks).reset_index()
 
 
 def check_regime_tables(regimes: dict, tables: dict) -> str:
@@ -405,7 +429,7 @@ def mz_tables(forecasts: pd.DataFrame, periods: list[str]) -> dict:
             for kind in ("OLS", "GLS"):
                 rows.append({"label": label, "estimator": kind, **table.loc[kind].to_dict()})
         tables[period] = pd.DataFrame(rows)
-        tables[period].to_csv(period_table_path("mz_regressions", period), index=False)
+    save_by_period(tables, MZ_REGRESSIONS_PATH)
     return tables
 
 
@@ -441,7 +465,7 @@ def dm_tables(forecasts: pd.DataFrame, periods: list[str]) -> dict:
                  **diebold_mariano(actual, pivot[better], pivot[worse], lags=NEWEY_WEST_LAGS)}
                 for better, worse in dm_comparisons(frame)]
         tables[period] = pd.DataFrame(rows)
-        tables[period].to_csv(period_table_path("dm_tests", period), index=False)
+    save_by_period(tables, DM_TESTS_PATH)
     return tables
 
 
@@ -596,10 +620,11 @@ def summary(tables: dict) -> str:
     periods = [period for period in ("test", "final") if period in tables]
     if not periods:
         return "test and final: gates closed, nothing to summarise"
+    dm_tests = period_tables(DM_TESTS_PATH)
     blocks = []
     for period in periods:
         main = tables[period].set_index("label")
-        dm = pd.read_csv(period_table_path("dm_tests", period))
+        dm = dm_tests[period]
 
         def dm_p(model, against):
             """One-sided DM p-value of `model` against `against`; NaN if the pair was not tested."""
@@ -669,7 +694,7 @@ def summary(tables: dict) -> str:
 # ---- 9. Robustness checks ----
 
 def garch_from_forecasts(forecasts: pd.DataFrame) -> pd.DataFrame:
-    """The GARCH forecasts step 3 saved, shaped as _garch_long reads them, so none is refitted."""
+    """The GARCH forecasts step 3 saved, so the robustness checks do not refit them."""
     rows = forecasts[(forecasts["model"] == "GARCH") & (forecasts["variant"] == "main")
                      & (forecasts["market"] == "wti")]
     return pd.DataFrame({"week": rows["week"].to_numpy(),
@@ -833,7 +858,7 @@ def robustness_checks(data: dict, forecasts: pd.DataFrame, tuning: pd.DataFrame,
 # ---- 10. The backtest ----
 
 def next_week_returns(weekly_log_returns: pd.Series, weeks: pd.DatetimeIndex) -> pd.Series:
-    """Simple return of week t+1, indexed by week t."""
+    """Simple return of week t+1 on row t: a weight set on Friday t earns the week after."""
     shifted = weekly_log_returns.copy()
     # the return of the Friday seven days after t, moved back onto week t
     shifted.index = shifted.index - pd.Timedelta(days=DAYS_PER_CALENDAR_WEEK)
@@ -851,7 +876,7 @@ def check_alignment(next_returns: pd.Series, weekly_log_returns: pd.Series,
 
 
 def target_volatility(train_log_returns: pd.Series) -> float:
-    """Annualised volatility (decimal) of WTI's weekly simple returns on the training rows."""
+    """WTI's volatility on the training rows: the target cannot depend on later years."""
     return float(np.expm1(train_log_returns).std(ddof=1) * np.sqrt(WEEKS_PER_YEAR))
 
 
@@ -867,7 +892,7 @@ def annual_vol_from_variance(var_pred: pd.Series) -> pd.Series:
 
 def vol_target_weights(var_pred: pd.Series, target_vol: float,
                        max_leverage: float) -> pd.Series:
-    """Volatility targeting: target volatility over forecast volatility, capped."""
+    """Hold less when the forecast volatility is high, capped (Moreira & Muir, 2017)."""
     # target_vol is annualised (decimal); max_leverage is in multiples of capital
     return (target_vol / annual_vol_from_variance(var_pred)).clip(upper=max_leverage)
 
@@ -881,13 +906,13 @@ def mean_variance_weights(var_pred: pd.Series, reference_variance: float,
 
 def momentum_signs(weekly_log_returns: pd.Series, weeks: pd.DatetimeIndex,
                    window: int) -> pd.Series:
-    """Sign of the cumulative log return over the `window` weeks ending with week t."""
+    """Long after a year of gains, short after losses: sign of the last `window` weeks."""
     past = weekly_log_returns.rolling(window, min_periods=window).sum()
     return np.sign(past.reindex(weeks))
 
 
 def max_drawdown(net_returns: pd.Series) -> float:
-    """Largest fall from a previous peak of wealth, as a negative fraction."""
+    """Largest fall from a previous peak of wealth: the worst loss an investor saw."""
     wealth = (1 + net_returns).cumprod()
     return float((wealth / wealth.cummax() - 1).min())
 
@@ -996,13 +1021,41 @@ def run_backtest(data: dict, forecasts: pd.DataFrame, tables: dict,
     return result, text
 
 
-# ---- 11. Reading the results, also for the report ----
+# ---- 11. Reading and naming the results, also for the report ----
 
 EVALUATED = SPLIT_NAMES[1:]
 
 
+def readable(label: str) -> str:
+    """A model label in words, so no reader has to decode names such as 'RF-hybrid / hybrid'."""
+    return DISPLAY_NAMES.get(label, label)
+
+
+def readable_feature(term: str) -> str:
+    """A feature or regression term in words; the _z suffix only says it is standardised."""
+    name = term.removesuffix("_z")
+    return FEATURE_NAMES.get(name, name)
+
+
+def readable_strategy(name: str) -> str:
+    """A backtest strategy in words, naming the model behind 'best base' and 'best full'."""
+    # the label in brackets says which model drives the strategy
+    label = re.search(r"\(([^()]+ / [^()]+)\)", name)
+    rule, _, forecaster = name.partition(", ")
+    if not forecaster:
+        model = f", {readable(label.group(1))}" if label else ""
+        rules = {"buy and hold": "Buy and hold",
+                 "regime risk-off": "Out of the market in turbulent weeks"}
+        return rules.get(name, "Volatility-scaled momentum" + model)
+    rule = {"vol target": "Volatility target"}.get(rule, "Mean-variance")
+    if label:
+        return f"{rule}, {readable(label.group(1))}"
+    return f"{rule}, " + {"naive (last week)": "last week's variance",
+                          "GARCH": readable("GARCH / garch")}.get(forecaster, forecaster)
+
+
 def missing_message(name: str) -> str:
-    """Which command writes an output of results/, and the gate it needs."""
+    """Which command writes an output file, and the gate it needs."""
     step, gate = OUTPUTS[name]
     if gate:
         # a gated output needs new forecasts, so step 3 must run again with the gate open
@@ -1031,21 +1084,15 @@ def show_figure(name: str, width: int = 800):
     return Image(filename=str(path), width=width)
 
 
-def read_result(name: str) -> pd.DataFrame:
-    """A table of results/tables, with a clear error naming the step that writes it."""
-    return pd.read_csv(require(TABLES_DIR / name, OUTPUTS[name][0]))
+def read_result(path: Path) -> pd.DataFrame:
+    """A saved table, with a clear error naming the step that writes it if it is missing."""
+    return pd.read_csv(require(path, OUTPUTS[path.relative_to(TABLES_DIR).as_posix()][0]))
 
 
-def period_tables(name: str) -> dict:
-    """A per-period table (e.g. losses_main) for every period that has one."""
-    tables = {}
-    for period in EVALUATED:
-        path = period_table_path(name, period)
-        if path.exists():
-            tables[period] = pd.read_csv(path)
-    if not tables:
-        require(period_table_path(name, EVALUATED[0]), 4)
-    return tables
+def period_tables(path: Path) -> dict:
+    """The tables of a file that holds every open period, one per period."""
+    return {period: table.drop(columns="period").reset_index(drop=True)
+            for period, table in read_result(path).groupby("period", sort=False)}
 
 
 def read_features() -> pd.DataFrame:
@@ -1114,7 +1161,7 @@ def _model_order(tables: dict) -> list[str]:
 
 
 def fig_volatility(panel: pd.DataFrame, features: pd.DataFrame, folder: Path = FIGURES_DIR):
-    """Figure 1: WTI volatility over the sample, periods shaded, negative-price week marked."""
+    """Figure 1: WTI volatility over the sample, to show it is persistent and spiky."""
     first, last = features.index.min(), panel.index.max()
     vol = panel.loc[first:last, "wti_rvol_ann"].dropna()
     negative = panel.index[panel["wti_negative_price_week"] == 1]
@@ -1134,7 +1181,7 @@ def fig_volatility(panel: pd.DataFrame, features: pd.DataFrame, folder: Path = F
 
 
 def fig_inventories(features: pd.DataFrame, folder: Path = FIGURES_DIR):
-    """Figure 2: crude stocks against their seasonal norm, and the deviation over time."""
+    """Figure 2: crude stocks against their norm, and how far validation left the training range."""
     stocks = read_series("crude_stocks")
     # crude_deviation = level / norm - 1, so the norm follows from the saved feature
     rows = features[["eia_week", "crude_deviation"]]
@@ -1156,8 +1203,13 @@ def fig_inventories(features: pd.DataFrame, folder: Path = FIGURES_DIR):
                           f"{CLIP_PERCENTILES[1]:g}th percentile)")
     axes[1].plot(rows["eia_week"], PERCENT * rows["crude_deviation"], linewidth=0.9,
                  color=FIGURE_COLOURS[2], label="deviation from the norm")
-    for boundary in (TRAIN_END, VALID_END):
+    # the dates that matter for the drift: the scaler and clipping limits stop learning at
+    # the first line, and the settings are frozen at the second
+    for boundary, text in ((TRAIN_END, "validation starts"), (VALID_END, "test starts")):
         axes[1].axvline(pd.Timestamp(boundary), color="grey", linestyle="--", linewidth=0.8)
+        axes[1].annotate(text, (pd.Timestamp(boundary), 0.03), xytext=(4, 0),
+                         xycoords=("data", "axes fraction"), textcoords="offset points",
+                         fontsize=8, color="dimgrey")
     axes[1].set_ylabel("deviation from norm (%)")
     axes[1].set_xlabel("date (EIA week ending Friday)")
     axes[1].legend(fontsize=8, loc="upper left")
@@ -1166,28 +1218,28 @@ def fig_inventories(features: pd.DataFrame, folder: Path = FIGURES_DIR):
 
 
 def fig_harx(harx: pd.DataFrame, folder: Path = FIGURES_DIR):
-    """Figure 3: HAR-X coefficients with Newey-West confidence intervals."""
-    table = harx[harx["term"] != "const"].iloc[::-1]
+    """Figure 3: HAR-X coefficients with their intervals, coloured by group of features."""
+    table = harx[harx["term"] != "const"].iloc[::-1].reset_index(drop=True)
+    names = table["term"].str.removesuffix("_z")
     confidence = 1 - SIGNIFICANCE_LEVEL
     half_width = stats.norm.ppf(1 - SIGNIFICANCE_LEVEL / 2) * table["newey_west_se"]
-    colours = [FIGURE_COLOURS[0] if t.startswith("har_") else
-               FIGURE_COLOURS[1] if t.startswith("expiry") else FIGURE_COLOURS[2]
-               for t in table["term"]]
-    fig, ax = plt.subplots(figsize=(7, 6))
-    ax.errorbar(table["coefficient"], range(len(table)), xerr=half_width, fmt="none",
-                ecolor=colours, elinewidth=1.5)
-    ax.scatter(table["coefficient"], range(len(table)), color=colours, zorder=3)
+    fig, ax = plt.subplots(figsize=(8, 6))
+    # one colour per group, so past volatility can be compared with the oil data at a glance
+    for (group, members), colour in zip(FEATURE_GROUPS.items(), FIGURE_COLOURS):
+        rows = table.index[names.isin(members)]
+        ax.errorbar(table["coefficient"][rows], rows, xerr=half_width[rows], fmt="o",
+                    color=colour, elinewidth=1.5, markersize=6, label=group)
     ax.axvline(0, color="black", linewidth=0.8)
-    ax.set_yticks(range(len(table)), [t.removesuffix("_z") for t in table["term"]])
-    ax.set_xlabel("coefficient (log variance per standard deviation)")
-    ax.set_title(f"HAR-X in sample up to the end of validation, {confidence:.0%} "
-                 "Newey-West intervals")
+    ax.set_yticks(range(len(table)), [readable_feature(name) for name in names])
+    ax.set_xlabel("coefficient (log variance per standard deviation; expiry: 0 or 1)")
+    ax.set_title(f"HAR-X in sample up to {VALID_END[:4]}, {confidence:.0%} Newey-West intervals")
+    ax.legend(fontsize=9, loc="lower right")
     fig.tight_layout()
     return fig, save_figure(fig, "fig3_harx", folder)
 
 
 def dm_against_har(forecasts: pd.DataFrame, period: str) -> pd.Series:
-    """One-sided Diebold-Mariano p-value of each model against HAR, on shared weeks."""
+    """One-sided DM p-value of each model against HAR, which the saved DM tables do not all hold."""
     frame = balanced(forecasts[forecasts["split"] == period])
     pivot = frame.pivot(index="week", columns="label", values="var_pred")
     actual = frame.drop_duplicates("week").set_index("week")["y_var"].loc[pivot.index]
@@ -1197,28 +1249,36 @@ def dm_against_har(forecasts: pd.DataFrame, period: str) -> pd.Series:
 
 
 def fig_qlike_vs_har(tables: dict, forecasts: pd.DataFrame, folder: Path = FIGURES_DIR):
-    """Figure 4: QLIKE relative to HAR per period, with Diebold-Mariano significance."""
+    """Figure 4: QLIKE relative to HAR, one panel per period, coloured by what a model is given."""
     # the QLIKE of a perfect forecast is printed, not drawn, so the axis stays on the models
     order = _model_order(tables)[::-1]
-    fig, axes = plt.subplots(1, len(tables), figsize=(4.5 * len(tables) + 2, 5),
+    y = pd.Series(np.arange(len(order)), index=order)
+    group_colours = dict(zip(INPUT_GROUPS, (FIGURE_COLOURS[7], *FIGURE_COLOURS[:3])))
+    fig, axes = plt.subplots(1, len(tables), figsize=(3.6 * len(tables) + 2.5, 5.2),
                              sharey=True, squeeze=False)
     har_qlikes = []
     for ax, (period, table) in zip(axes[0], tables.items()):
         table = table.set_index("label").reindex(order)
         p_values = dm_against_har(forecasts, period).reindex(order)
-        significant = p_values < SIGNIFICANCE_LEVEL
-        y = np.arange(len(order))
-        ax.scatter(table["qlike_vs_har"][~significant], y[~significant], facecolors="none",
-                   edgecolors=FIGURE_COLOURS[0], label="not significantly better than HAR")
-        ax.scatter(table["qlike_vs_har"][significant], y[significant], color=FIGURE_COLOURS[0],
-                   label=f"better than HAR, one-sided DM p < {SIGNIFICANCE_LEVEL:g}")
-        ax.axvline(1.0, color="black", linewidth=0.8, label="HAR")
-        ax.set_yticks(y, order)
-        ax.set_xlabel("QLIKE / HAR's QLIKE (no unit, below 1 beats HAR)")
+        for label, ratio in table["qlike_vs_har"].items():
+            group = next(name for name, sets in INPUT_GROUPS.items()
+                         if label.split(" / ")[1] in sets)
+            # filled only when the gain over HAR is significant (Diebold & Mariano, 1995)
+            filled = p_values[label] < SIGNIFICANCE_LEVEL
+            ax.scatter(ratio, y[label], s=45, zorder=3, edgecolors=group_colours[group],
+                       facecolors=group_colours[group] if filled else "white", linewidths=1.6)
+        ax.axvline(1.0, color="black", linewidth=0.8)
+        ax.set_yticks(y, [readable(label) for label in order])
         ax.set_title(f"{period} ({int(table['n_weeks'].iloc[0])} weeks)")
         har_qlikes.append(f"{table.loc[BENCHMARK, 'qlike']:.4f} in {period}")
-    axes[0][0].legend(fontsize=7, loc="lower left")
+    fig.supxlabel("QLIKE divided by HAR's QLIKE (left of 1 beats HAR)", fontsize=10)
+    marker = partial(plt.Line2D, [], [], linestyle="", marker="o", markersize=7)
+    handles = [marker(markeredgecolor=colour, markerfacecolor="white", markeredgewidth=1.6,
+                      label=group) for group, colour in group_colours.items()]
+    handles.append(marker(color="grey", label=f"filled: significantly better than HAR "
+                                              f"(one-sided DM p < {SIGNIFICANCE_LEVEL:g})"))
     fig.tight_layout()
+    fig.legend(handles=handles, loc="upper center", bbox_to_anchor=(0.5, 0.0), ncol=3, fontsize=8)
     floor = perfect_forecast_qlike(DAYS_PER_WEEK)
     return fig, (f"{save_figure(fig, 'fig4_qlike_vs_har', folder)}\n"
                  f"noise floor: a perfect forecast scored against a proxy built from "
@@ -1227,7 +1287,7 @@ def fig_qlike_vs_har(tables: dict, forecasts: pd.DataFrame, folder: Path = FIGUR
 
 
 def fig_full_minus_base(forecasts: pd.DataFrame, tables: dict, folder: Path = FIGURES_DIR):
-    """Figure 5: cumulative QLIKE of each family's oil-data model minus its base."""
+    """Figure 5: when the oil data helped or hurt, as a cumulative QLIKE difference."""
     # weeks are those every model shares, as in the DM tables, so a line ends a
     # period at n_weeks x that table's mean difference
     frame = pd.concat([balanced(forecasts[forecasts["split"] == p]) for p in tables])
@@ -1242,27 +1302,30 @@ def fig_full_minus_base(forecasts: pd.DataFrame, tables: dict, folder: Path = FI
     for (full, base), colour in zip(pairs, FIGURE_COLOURS):
         if full in losses and base in losses:
             ax.plot(losses.index, (losses[full] - losses[base]).cumsum(), linewidth=1.2,
-                    color=colour, label=f"{full} minus {base.split(' / ')[1]}")
+                    color=colour, label=readable(full))
     ax.axhline(0, color="black", linewidth=0.8)
     ax.set_ylabel("cumulative QLIKE difference\n(no unit; below 0 = the oil data help)")
     ax.set_xlabel("date (week ending Friday)")
-    ax.set_title("Cumulative QLIKE of the oil-data model minus the same family's base model")
-    ax.legend(fontsize=8, ncol=3, loc="upper left")
+    ax.set_title("Cumulative QLIKE of each oil-data model minus the same model "
+                 "with past volatility only")
+    ax.legend(fontsize=8, ncol=2, loc="upper left")
     fig.tight_layout()
     return fig, save_figure(fig, "fig5_full_minus_base", folder)
 
 
 def _strategy_style(name: str) -> dict:
-    """Colour by forecaster; buy and hold in black."""
-    forecasters = ("HAR", "best base", "best full")
+    """Colour by forecaster, the same in every panel; buy and hold in black."""
+    forecasters = ("HAR", "best base", "best full", "GARCH")
     colour = next((FIGURE_COLOURS[i] for i, f in enumerate(forecasters) if f", {f}" in name),
                   "black")
-    return {"color": colour, "label": name.split(", ", 1)[-1]}
+    # the panel title already names the rule, so the legend names only the forecaster
+    words = readable_strategy(name)
+    return {"color": colour, "label": words.split(", ", 1)[1] if ", " in name else words}
 
 
 def fig_backtest(weekly: pd.DataFrame, features: pd.DataFrame, folder: Path = FIGURES_DIR):
     """Figure 6: wealth of each rule on a log scale, and rolling volatility vs the target."""
-    # one row per rule, so no panel holds more than five lines
+    # one row of panels per rule, so each forecaster can be compared within a rule
     train = features["split"] == "train"
     target_vol = target_volatility(features.loc[train, "wti_ret_w"])
     keep = weekly["strategy"].str.startswith(FIGURE_BACKTEST_STRATEGIES)
@@ -1311,40 +1374,141 @@ def backtest_figure(features: pd.DataFrame):
 
 # ---- 13. Tables ----
 
-def to_tex(frame: pd.DataFrame, caption: str, label: str, digits: int = 4) -> str:
-    """A table as LaTeX with booktabs rules: text left, numbers right, `digits` decimals."""
-    def cell(value) -> str:
-        """One table cell as LaTeX text: numbers rounded, special characters escaped."""
-        if isinstance(value, (float, np.floating)):
-            return "" if np.isnan(value) else f"{round(value, digits):.6f}"
-        text = str(value)
-        for char in "&%$#_{}":
-            text = text.replace(char, "\\" + char)
-        return text
+def tex_cell(value, digits: int = TABLE_DIGITS) -> str:
+    """One table cell as LaTeX text: numbers rounded, special characters escaped."""
+    if isinstance(value, (float, np.floating)):
+        # + 0.0 turns a rounded -0.0 into 0.0
+        return "" if np.isnan(value) else f"{round(value, digits) + 0.0:.{digits}f}"
+    text = str(value)
+    for char in "&%$#_{}":
+        text = text.replace(char, "\\" + char)
+    return text
 
+
+def to_tex(frame: pd.DataFrame, caption: str, label: str, by_period: bool = False) -> str:
+    """A table as LaTeX with booktabs rules: text left, numbers right."""
     align = "".join("r" if pd.api.types.is_numeric_dtype(frame[c]) else "l" for c in frame)
-    rows = [" & ".join(cell(c) for c in frame.columns) + " \\\\"]
-    rows += [" & ".join(cell(v) for v in row) + " \\\\" for row in frame.itertuples(index=False)]
-    lines = ["\\begin{table}", f"\\caption{{{caption}}}", f"\\label{{{label}}}",
-             f"\\begin{{tabular}}{{{align}}}", "\\toprule", rows[0], "\\midrule", *rows[1:],
+    rows, previous = [], None
+    for row in frame.itertuples(index=False):
+        cells = [tex_cell(value) for value in row]
+        if by_period:
+            # name each period once and draw a rule between periods, so they stay easy to tell apart
+            if previous is not None and row[0] != previous:
+                rows.append("\\midrule")
+            cells[0] = "" if row[0] == previous else cells[0]
+            previous = row[0]
+        rows.append(" & ".join(cells) + " \\\\")
+    lines = ["\\begin{table}[htbp]", "\\centering", "\\small", f"\\caption{{{tex_cell(caption)}}}",
+             f"\\label{{{label}}}", f"\\begin{{tabular}}{{{align}}}", "\\toprule",
+             " & ".join(tex_cell(c) for c in frame.columns) + " \\\\", "\\midrule", *rows,
              "\\bottomrule", "\\end{tabular}", "\\end{table}"]
     return "\n".join(lines) + "\n"
 
 
-def save_table(frame: pd.DataFrame, name: str, caption: str) -> str:
-    """Write one table as LaTeX for Overleaf; its numbers are in a CSV already."""
-    (TABLES_DIR / f"{name}.tex").write_text(to_tex(frame, caption, f"tab:{name}"))
-    return f"saved results/tables/{name}.tex"
+def save_table(frame: pd.DataFrame, name: str, caption: str, by_period: bool = False) -> str:
+    """Write one table as LaTeX for the paper; its numbers are in a CSV already."""
+    PAPER_TABLES_DIR.mkdir(parents=True, exist_ok=True)
+    text = to_tex(frame, caption, f"tab:{name}", by_period)
+    (PAPER_TABLES_DIR / f"{name}.tex").write_text(text)
+    return f"{name}.tex"
 
 
-def main_loss_tables() -> str:
-    """The main loss table of every evaluated period, as LaTeX."""
-    return "\n".join(save_table(table, f"tab_losses_main_{period}",
-                                f"Forecast losses, {period} period (lower QLIKE is better).")
-                     for period, table in period_tables("losses_main").items())
+def periods_together(tables: dict, in_words) -> pd.DataFrame:
+    """The tables of every period in words, stacked, with the period in the first column."""
+    return (pd.concat({period: in_words(table) for period, table in tables.items()},
+                      names=["Period"]).reset_index(level="Period"))
 
 
-# The methods used, each with the code that implements it and its source; save_methods
+def losses_for_paper(table: pd.DataFrame) -> pd.DataFrame:
+    """The main loss table in words, with MSE relative to HAR because raw MSE has no scale."""
+    return pd.DataFrame({"Model": table["label"].map(readable), "QLIKE": table["qlike"],
+                         "QLIKE / HAR": table["qlike_vs_har"], "MSE / HAR": table["mse_vs_har"],
+                         "R-squared": table["r2_variance"],
+                         "Weeks better than HAR (%)": table["beats_har_pct"]})
+
+
+def dm_for_paper(table: pd.DataFrame) -> pd.DataFrame:
+    """The Diebold-Mariano tests in words."""
+    return pd.DataFrame({"Model": table["model"].map(readable),
+                         "Against": table["against"].map(readable),
+                         "Loss difference": table["mean_loss_difference"],
+                         "DM statistic": table["dm_statistic"],
+                         "p, one-sided": table["p_value_one_sided"]})
+
+
+def improvements_for_paper(table: pd.DataFrame) -> pd.DataFrame:
+    """The improvement checks of the amendment, in words."""
+    # the description of variant d ends with a model label, which is put in words too
+    described = table["description"].replace(DISPLAY_NAMES, regex=True)
+    return pd.DataFrame({"Variant": table["variant"], "Change tried": described,
+                         "Family": table["family"].map(FAMILY_NAMES), "QLIKE": table["qlike"],
+                         "QLIKE without it": table["base_qlike"],
+                         "Change (%)": table["pct_vs_base"],
+                         "DM p, one-sided": table["dm_p_one_sided"]})
+
+
+def robustness_for_paper(table: pd.DataFrame) -> pd.DataFrame:
+    """The robustness checks with one row per model and one column per check."""
+    # the DM test of each oil-data model is a row of its own under the QLIKEs, so the
+    # reader sees the size of the gap and its significance in the same column
+    checks = list(dict.fromkeys(table["check"]))
+    qlikes = table.pivot(index="model", columns="check", values="qlike")
+    p_values = table.pivot(index="model", columns="check", values="dm_p_full_vs_base")
+    qlikes, p_values = qlikes.loc[ROBUSTNESS_MODELS, checks], p_values[checks].dropna()
+    qlikes.index = [readable(label) for label in qlikes.index]
+    p_values.index = [f"DM p: {FAMILY_NAMES[label.split(' / ')[0]]}, oil data vs none"
+                      for label in p_values.index]
+    return (pd.concat([qlikes, p_values]).rename(columns={"ref": "Main"})
+            .rename_axis("Model").reset_index())
+
+
+def backtest_for_paper(table: pd.DataFrame) -> pd.DataFrame:
+    """The performance of every strategy, in words."""
+    dearest = max(BACKTEST_COSTS_BP)
+    return pd.DataFrame({"Period": table["period"],
+                         "Strategy": table["strategy"].map(readable_strategy),
+                         "Return (%)": table["annual_return_pct"],
+                         "Volatility (%)": table["annual_vol_pct"], "Sharpe": table["sharpe"],
+                         f"Sharpe, {dearest} bp costs": table[f"sharpe_net_{dearest}bp"],
+                         "Max drawdown (%)": table["max_drawdown_pct"],
+                         "Turnover": table["avg_turnover"]})
+
+
+def paper_tables() -> str:
+    """Write the LaTeX tables of the paper from the saved results and the list of methods."""
+    splits = read_result(SAMPLE_SPLITS_PATH).set_axis(
+        ["Period", "Weeks", "First week", "Last week"], axis=1)
+    losses, dm_tests = period_tables(LOSSES_PATH), period_tables(DM_TESTS_PATH)
+    weeks = ", ".join(f"{period} {int(table['n_weeks'].iloc[0])}"
+                      for period, table in losses.items())
+    saved = [save_table(splits, "sample_splits", "The four periods, by the week a forecast "
+                        "is made. One test week has no GARCH forecast (a market holiday on the "
+                        "first Friday of 2021), so every model is compared without it."),
+             save_table(methods_table(), "methods", "Methods, the code of each and its source."),
+             save_table(periods_together(losses, losses_for_paper), "losses",
+                        f"Forecast losses by period (weeks: {weeks}); lower QLIKE is better.",
+                        by_period=True),
+             save_table(periods_together(dm_tests, dm_for_paper), "dm_tests",
+                        f"Diebold-Mariano tests on QLIKE by period (weeks: {weeks}); a small p "
+                        "means the model beats the one it is tested against.", by_period=True)]
+    # these two exist only once their period is open
+    if ROBUSTNESS_PATH.exists():
+        robust = pd.read_csv(ROBUSTNESS_PATH)
+        checks = robust[robust["check"] != "ref"].drop_duplicates("check")
+        legend = "; ".join(f"{row.check}: {row.variant}" for row in checks.itertuples())
+        # the check descriptions name two code variables, which are put in words
+        legend = legend.replace(" rv_fss", "").replace("cushing_change", "Cushing stocks")
+        saved.append(save_table(robustness_for_paper(robust), "robustness",
+                                f"Robustness of the test-period QLIKE. {legend}."))
+    if BACKTEST_PATH.exists():
+        saved.append(save_table(backtest_for_paper(pd.read_csv(BACKTEST_PATH)), "backtest",
+                                "Backtest of the trading strategies, before costs unless stated.",
+                                by_period=True))
+    return (f"saved {len(saved)} LaTeX tables in {PAPER_TABLES_DIR.relative_to(ROOT)}: "
+            f"{', '.join(saved)}")
+
+
+# The methods used, each with the code that implements it and its source; methods_table
 # fails if a name drifts away from the code.
 METHODS = [
     ("OLS regression (the HAR benchmark and HAR-X)", "models.fit_predict_ols", "Lecture 4"),
@@ -1372,33 +1536,39 @@ METHODS = [
 ]
 
 
-def save_methods() -> str:
-    """Check that every function named in METHODS exists, then save the table."""
+def methods_table() -> pd.DataFrame:
+    """The methods with their code and source, after checking that every function exists."""
     for _, where, _ in METHODS:
         for reference in where.split(", "):
             module, name = reference.split(".")
             if not hasattr(importlib.import_module(f"src.{module}"), name):
                 raise AssertionError(f"{reference} named in METHODS does not exist")
-    table = pd.DataFrame(METHODS, columns=["method", "code", "source"])
-    table.to_csv(METHODS_PATH, index=False)
-    return f"saved {METHODS_PATH.relative_to(ROOT)} ({len(table)} methods, every name checked)"
+    return pd.DataFrame(METHODS, columns=["Method", "Code", "Source"])
 
 
 def check_outputs() -> str:
-    """results/ holds only the files the report reads, and every figure that can be drawn."""
-    tables = {p.name for p in TABLES_DIR.iterdir() if not p.name.startswith(".")}
-    figures = {p.stem for p in FIGURES_DIR.iterdir() if p.suffix.lstrip(".") in FIGURE_FORMATS}
-    others = {p.name for p in FIGURES_DIR.iterdir()
-              if not p.name.startswith(".") and p.suffix.lstrip(".") not in FIGURE_FORMATS}
-    unknown = sorted((tables | figures | others) - set(OUTPUTS))
+    """Raise unless every expected output exists and results/ holds no other file."""
+    def files(folder: Path) -> set[str]:
+        """The files below a folder, by relative path, without system files such as .DS_Store."""
+        return {path.relative_to(folder).as_posix() for path in folder.rglob("*")
+                if path.is_file() and not path.name.startswith(".")}
+
+    # a file whose period is still closed is not expected yet
+    expected = {name for name, (_, gate) in OUTPUTS.items()
+                if gate is None or getattr(config, gate)}
+    figures = {f"{name}.{fmt}" for name in expected if "." not in name for fmt in FIGURE_FORMATS}
+    tables = {name for name in expected if name.endswith(".csv")}
+    latex = {name for name in expected if name.endswith(".tex")}
+    unknown = sorted((files(TABLES_DIR) - tables) | (files(FIGURES_DIR) - figures))
     if unknown:
-        raise AssertionError(f"results/ holds files the report does not read: {unknown}")
-    incomplete = [name for name in figures
-                  if not all((FIGURES_DIR / f"{name}.{fmt}").exists() for fmt in FIGURE_FORMATS)]
-    if incomplete or (BACKTEST_PATH.exists() and "fig6_backtest" not in figures):
-        raise AssertionError(f"a figure is missing a format or was not drawn: {incomplete}")
-    return (f"check passed: results/ holds {len(tables)} tables and {len(figures)} figures, "
-            "all read by the report")
+        raise AssertionError(f"results/ holds files that no step writes: {unknown}")
+    # other files are allowed in paper/tables/, which also belongs to the paper
+    missing = sorted((tables - files(TABLES_DIR)) | (figures - files(FIGURES_DIR))
+                     | (latex - files(PAPER_TABLES_DIR)))
+    if missing:
+        raise AssertionError(f"outputs that were not written: {missing}")
+    return (f"check passed: {len(tables)} CSV tables and {len(figures)} figures in results/, "
+            f"{len(latex)} LaTeX tables in paper/tables/, and no other file in results/")
 
 
 # ---- 14. Steps 4 and 5 ----
@@ -1459,11 +1629,11 @@ def make_figures() -> None:
     apply_style()
     panel, features = ft.read_panel(), read_features()
     forecasts = read_forecasts()
-    losses = period_tables("losses_main")
+    losses = period_tables(LOSSES_PATH)
     messages = [
         fig_volatility(panel, features)[1],
         fig_inventories(features)[1],
-        fig_harx(read_result("harx_insample.csv"))[1],
+        fig_harx(read_result(HARX_INSAMPLE_PATH))[1],
         fig_qlike_vs_har(losses, forecasts)[1],
         fig_full_minus_base(forecasts, losses)[1],
         backtest_figure(features)[1],
@@ -1474,31 +1644,12 @@ def make_figures() -> None:
 
 
 def make_tables() -> None:
-    """Write the LaTeX and methods tables, then check results/ holds only what the report reads."""
-    print(main_loss_tables())
-    print(save_methods())
+    """Write the LaTeX tables of the paper, then check that every output file is in place."""
+    print(paper_tables())
     print(check_outputs())
 
 
 # ---- 15. The results, printed at the end of main.py ----
-
-# Model labels in words: the family, then what it is given beyond past volatility.
-FAMILY_NAMES = {"HAR": "HAR", "GARCH": "GARCH(1,1)", "Lasso": "Lasso",
-                "RandomForest": "Random forest", "LSTM": "LSTM",
-                "Lasso-hybrid": "Lasso", "RF-hybrid": "Random forest"}
-SET_NAMES = {"har": "", "garch": "", "base": ", past volatility only", "full": " + oil data",
-             "full_pca": " + oil data (principal components)",
-             "core": " + 3 core oil features", "rolling": " + oil data (rolling scores)",
-             "hybrid": " + oil data + GARCH forecast"}
-
-
-def readable(label: str) -> str:
-    """A model label in words, e.g. 'RandomForest / full' -> 'Random forest + oil data'."""
-    model, _, feature_set = label.partition(" / ")
-    if model not in FAMILY_NAMES or feature_set not in SET_NAMES:
-        return label
-    return FAMILY_NAMES[model] + SET_NAMES[feature_set]
-
 
 def _verdict(change_pct: float, p_value: float) -> str:
     """Whether a lower loss is also significant at SIGNIFICANCE_LEVEL."""
@@ -1544,7 +1695,7 @@ def _harx_count(harx: pd.DataFrame) -> tuple[int, int, str]:
     return significant, len(oil), (
         f"HAR-X regression in sample up to {VALID_END[:4]}: {significant} of {len(oil)} oil "
         f"coefficients significant at {SIGNIFICANCE_LEVEL:.0%}\n  (Newey-West errors; smallest "
-        f"p {smallest['p_value']:.3f}, {smallest['term'].removesuffix('_z')})")
+        f"p {smallest['p_value']:.3f}, {readable_feature(smallest['term'])})")
 
 
 def _improvement_lines(table: pd.DataFrame) -> list[str]:
@@ -1591,16 +1742,16 @@ def _answer(period: str, table: pd.DataFrame, dm_tests: pd.DataFrame,
 
 def results_summary() -> str:
     """The headline results, read from the saved tables and forecasts, as printed text."""
-    losses, dm_tests = period_tables("losses_main"), period_tables("dm_tests")
-    splits = read_result("sample_splits.csv").set_index("period")
+    losses, dm_tests = period_tables(LOSSES_PATH), period_tables(DM_TESTS_PATH)
+    splits = read_result(SAMPLE_SPLITS_PATH).set_index("period")
     forecasts = read_forecasts()
     lines = ["RESULTS", ""]
     for period, table in losses.items():
         lines += _model_lines(period, table, dm_against_har(forecasts, period), splits)
         lines += _oil_lines(table, dm_tests[period]) + [""]
-    harx_significant, harx_total, harx_line = _harx_count(read_result("harx_insample.csv"))
+    harx_significant, harx_total, harx_line = _harx_count(read_result(HARX_INSAMPLE_PATH))
     lines += [harx_line, ""]
-    lines += _improvement_lines(read_result("improvements_validation.csv")) + [""]
+    lines += _improvement_lines(read_result(IMPROVEMENTS_PATH)) + [""]
     latest = list(losses)[-1]
     lines.append(textwrap.fill(_answer(latest, losses[latest], dm_tests[latest],
                                        harx_significant, harx_total,

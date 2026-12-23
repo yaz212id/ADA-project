@@ -35,7 +35,6 @@ EIA_API_ROUTE = "https://api.eia.gov/v2/petroleum/pri/spt"
 
 EIA_API_PAGE_SIZE = 5000   # the API returns at most 5000 rows per request
 
-EIA_PAGE_URL = "https://www.eia.gov/dnav/pet/hist/LeafHandler.ashx?n=PET&s={series_id}&f={freq}"
 
 # First bytes of every Excel 97 (.xls) file. If EIA returns an HTML error page
 # instead of a file, this check catches it before it is saved.
@@ -56,11 +55,6 @@ class Series:
     def url(self) -> str:
         """URL of the EIA .xls history file for this series."""
         return EIA_HIST_URL.format(series_id=self.series_id, freq=self.freq)
-
-    @property
-    def page_url(self) -> str:
-        """Human-readable EIA page for the series, for the README and the paper."""
-        return EIA_PAGE_URL.format(series_id=self.series_id, freq=self.freq.upper())
 
     @property
     def xls_path(self) -> Path:
@@ -124,7 +118,7 @@ class DataSourceError(RuntimeError):
 
 
 def download_series(s: Series, force: bool = False, timeout: int = 60) -> str:
-    """Download one EIA .xls history file into `data/raw/xls/`."""
+    """Download one EIA .xls file, unless it is on disk: later runs then need no EIA server."""
     if s.xls_path.exists() and not force:
         return "already present"
 
@@ -212,12 +206,12 @@ def _api_get(path: str, params: dict, timeout: int = 120) -> dict:
 
 
 def api_route_metadata() -> dict:
-    """Metadata of the spot-price route: frequencies, facets and period range."""
+    """Metadata of the spot-price route; the cheapest request that tests the key."""
     return _api_get("/", {})
 
 
 def download_price_series(s: Series) -> pd.Series:
-    """Download one daily price series in full from the EIA API."""
+    """One daily price series in full from the EIA API, whose .xls files skip many trading days."""
     rows: list[dict] = []
     offset = 0
     while True:
@@ -246,7 +240,7 @@ def download_price_series(s: Series) -> pd.Series:
 
 
 def read_price_xls(s: Series) -> pd.Series | None:
-    """The same price series from the downloaded .xls file, or None if absent."""
+    """The same price series from the .xls file, to fill the few days the API lacks."""
     if not s.xls_path.exists():
         return None
     return read_eia_xls(s.xls_path).rename(s.name)
@@ -292,7 +286,7 @@ def download_prices(names: list[str] | None = None, fill_from_xls: bool = True) 
 
 
 def compare_price_sources(name: str) -> pd.DataFrame:
-    """Compare the API prices with the published .xls file, year by year."""
+    """The API against the .xls prices, year by year, to show the two sources agree."""
     s = SERIES_BY_NAME[name]
     old = read_price_xls(s)
     if old is None:
@@ -318,7 +312,7 @@ def compare_price_sources(name: str) -> pd.DataFrame:
 # ---- 3. Excel files to CSV ----
 
 def read_eia_xls(path: Path | str) -> pd.Series:
-    """Read one EIA history file and return a date-indexed series."""
+    """One EIA history file as a date-indexed series, found by its header row, not its position."""
     raw = pd.read_excel(path, sheet_name="Data 1", header=None, engine="xlrd")
     first_col = raw.iloc[:, 0].astype(str).str.strip()
 
@@ -348,7 +342,7 @@ def read_eia_xls(path: Path | str) -> pd.Series:
 
 def convert_xls_to_csv(src_dir: Path | str = RAW_XLS_DIR,
                        groups: tuple[str, ...] = ("weekly",)) -> pd.DataFrame:
-    """Convert every EIA .xls file in a folder to its named CSV, for the given groups."""
+    """Convert the weekly .xls files to CSV, which git can compare and any tool can read."""
     src_dir = Path(src_dir).expanduser()
     if not src_dir.is_dir():
         raise FileNotFoundError(f"Folder not found: {src_dir}")
@@ -397,14 +391,14 @@ def require(path: Path | str, step: int) -> Path:
 
 
 def read_series(name: str) -> pd.Series:
-    """Read one metric from its CSV, e.g. `read_series("crude_stocks")`."""
+    """Read one metric from its CSV by its project name, so no module builds file paths."""
     s = SERIES_BY_NAME[name]
     data = pd.read_csv(require(s.csv_path, 1), parse_dates=["date"], index_col="date")
     return data[name]
 
 
 def save_csv(frame: pd.DataFrame, path: Path, **kwargs) -> str:
-    """Write a table as CSV and say where, relative to the repository."""
+    """Write a table as CSV and return a line saying where, so every step reports its output."""
     path.parent.mkdir(parents=True, exist_ok=True)
     frame.to_csv(path, **kwargs)
     return f"saved {path.relative_to(ROOT)}"
@@ -420,13 +414,13 @@ def file_sha256(path: Path | str) -> str:
 
 
 def file_written_utc(path: Path | str) -> str:
-    """When a file was last written, in UTC."""
+    """When a file was last written, in UTC: the download time the manifest records."""
     stamp = datetime.fromtimestamp(Path(path).stat().st_mtime, tz=timezone.utc)
     return stamp.strftime("%Y-%m-%d %H:%M:%S UTC")
 
 
 def price_hash_report(series: list[Series] | None = None) -> pd.DataFrame:
-    """Compare the price CSVs on disk with the hashes in the manifest."""
+    """Compare the price files with the manifest: they are not in git, so a hash identifies them."""
     series = [s for s in SERIES if s.group == "prices"] if series is None else series
     if not MANIFEST_PATH.exists():
         return pd.DataFrame()
@@ -453,7 +447,7 @@ def price_hash_report(series: list[Series] | None = None) -> pd.DataFrame:
 
 
 def build_manifest(series: list[Series] = SERIES, save: bool = True) -> pd.DataFrame:
-    """Check every CSV and record what it contains in `data/raw/manifest.csv`."""
+    """Record the source, coverage and hash of every CSV, so others can check their copy."""
     rows = []
     for s in series:
         row = {"series_id": s.series_id, "metric": s.name, "description": s.description,
@@ -564,7 +558,7 @@ PRICE_VARS = ["rv", "rv_adj", "n_days", "log_rv", "rvol_ann", "ret_w", "rv_fss"]
 
 
 def daily_log_returns(prices: pd.Series) -> pd.DataFrame:
-    """Daily log returns, bridging over any price that is not positive."""
+    """Daily log returns, bridging over a price that is not positive because it has no log."""
     prices = prices.sort_index()
     positive = prices[prices > 0]
 
@@ -578,7 +572,7 @@ def daily_log_returns(prices: pd.Series) -> pd.DataFrame:
 
 
 def bridged_returns(name: str = "wti") -> pd.DataFrame:
-    """The returns that span more than one trading day, with the prices used."""
+    """The returns that span more than one trading day, listed so that none goes unnoticed."""
     prices = read_series(name).sort_index()
     frame = daily_log_returns(prices)
     bridged = frame[frame["days_covered"] > 1].copy()
@@ -612,7 +606,7 @@ def build_daily_returns(names: list[str] = PRICE_NAMES) -> pd.DataFrame:
 
 
 def non_positive_prices(name: str) -> pd.Series:
-    """The prices that are zero or negative."""
+    """The prices that are zero or negative: a log return cannot use them."""
     prices = read_series(name)
     return prices[prices <= 0]
 
@@ -620,7 +614,7 @@ def non_positive_prices(name: str) -> pd.Series:
 # ---- 7. Weekly realised variance ----
 
 def _fss_sum(week_returns: pd.Series) -> float:
-    """French-Schwert-Stambaugh variance of one week of daily log returns, before rescaling."""
+    """One week's variance with the autocovariance term of French, Schwert and Stambaugh (1987)."""
     values = week_returns.dropna().to_numpy()
     if values.size == 0:
         return np.nan
@@ -631,7 +625,7 @@ def _fss_sum(week_returns: pd.Series) -> float:
 
 def weekly_price_vars(prices: pd.Series, returns: pd.DataFrame,
                       min_days: int = MIN_DAYS_PER_WEEK) -> pd.DataFrame:
-    """Weekly realised variance and weekly return of one price series."""
+    """Weekly realised variance from daily returns (Andersen et al., 2003), and return."""
     weekly = returns.resample(WEEK_FREQ)
     # min_count=1 keeps a week with no valid return as NaN instead of 0.0
     rv = weekly["ret"].apply(lambda r: (r ** 2).sum(min_count=1))
@@ -679,14 +673,14 @@ def build_weekly_price_panel(returns: pd.DataFrame,
 # ---- 8. EIA release dates ----
 
 def build_eia_table(names: list[str] = EIA_NAMES) -> pd.DataFrame:
-    """The EIA weekly series side by side, one row per EIA week."""
+    """The EIA weekly series side by side, so one release date applies to a whole row."""
     table = pd.concat({name: read_series(name) for name in names}, axis=1)
     return table[names].sort_index().rename_axis("eia_week")
 
 
 def add_release_dates(table: pd.DataFrame,
                       lag_days: int = EIA_RELEASE_LAG_DAYS) -> pd.DataFrame:
-    """Add the date each EIA week became public."""
+    """Add the date each EIA week became public, which decides who could have known it."""
     out = table.reset_index()
     # An EIA week ends on a Friday and is published the next Wednesday, or Thursday after a
     # holiday. Six days later is that Thursday, never before the real release, so a forecast
@@ -698,7 +692,7 @@ def add_release_dates(table: pd.DataFrame,
 def align_eia_to_weeks(week_index: pd.DatetimeIndex,
                        table: pd.DataFrame,
                        lag_days: int = EIA_RELEASE_LAG_DAYS) -> pd.DataFrame:
-    """Attach to each panel week the latest EIA data published by that Friday."""
+    """Attach to each Friday the latest EIA data published by then, so no row sees the future."""
     panel_weeks = pd.DataFrame({"date": pd.DatetimeIndex(week_index)})
     releases = add_release_dates(table, lag_days=lag_days).sort_values("release_date")
 
@@ -723,12 +717,12 @@ def lookahead_violations(panel: pd.DataFrame,
 # ---- 9. The weekly panel and the target ----
 
 def week_index(start: str = SAMPLE_START, end: str = SAMPLE_END) -> pd.DatetimeIndex:
-    """Every week-ending Friday of the sample period."""
+    """Every week-ending Friday of the sample: one fixed calendar for prices and EIA data."""
     return pd.date_range(start=start, end=end, freq=WEEK_FREQ)
 
 
 def negative_price_weeks(week_index: pd.DatetimeIndex, name: str = "wti") -> pd.Series:
-    """1 for a week whose daily prices include a non-positive value, else 0."""
+    """1 for a week with a non-positive price, so the robustness checks can drop it."""
     prices = read_series(name)
     weeks = prices[prices <= 0].index.to_series().resample(WEEK_FREQ).count()
     flag = weeks.reindex(week_index, fill_value=0)
@@ -795,7 +789,7 @@ def panel_eia_missing_weeks(panel: pd.DataFrame,
 
 
 def build_targets(panel: pd.DataFrame, names: list[str] | None = None) -> pd.DataFrame:
-    """Next week's volatility, log scale and variance scale."""
+    """Next week's volatility: in logs to fit the models, as a variance to score them."""
     names = PRICE_NAMES if names is None else names
     columns = {}
     for name in names:
