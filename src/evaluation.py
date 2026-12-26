@@ -10,7 +10,6 @@ runs a self-test on simulated data.
 """
 from __future__ import annotations
 
-import importlib
 import re
 import subprocess
 import sys
@@ -1475,7 +1474,7 @@ def backtest_for_paper(table: pd.DataFrame) -> pd.DataFrame:
 
 
 def paper_tables() -> str:
-    """Write the LaTeX tables of the paper from the saved results and the list of methods."""
+    """Write the LaTeX tables of the paper from the saved results."""
     splits = read_result(SAMPLE_SPLITS_PATH).set_axis(
         ["Period", "Weeks", "First week", "Last week"], axis=1)
     losses, dm_tests = period_tables(LOSSES_PATH), period_tables(DM_TESTS_PATH)
@@ -1484,7 +1483,6 @@ def paper_tables() -> str:
     saved = [save_table(splits, "sample_splits", "The four periods, by the week a forecast "
                         "is made. One test week has no GARCH forecast (a market holiday on the "
                         "first Friday of 2021), so every model is compared without it."),
-             save_table(methods_table(), "methods", "Methods, the code of each and its source."),
              save_table(periods_together(losses, losses_for_paper), "losses",
                         f"Forecast losses by period (weeks: {weeks}); lower QLIKE is better.",
                         by_period=True),
@@ -1506,44 +1504,6 @@ def paper_tables() -> str:
                                 by_period=True))
     return (f"saved {len(saved)} LaTeX tables in {PAPER_TABLES_DIR.relative_to(ROOT)}: "
             f"{', '.join(saved)}")
-
-
-# The methods used, each with the code that implements it and its source; methods_table
-# fails if a name drifts away from the code.
-METHODS = [
-    ("OLS regression (the HAR benchmark and HAR-X)", "models.fit_predict_ols", "Lecture 4"),
-    ("Lasso (L1 penalty)", "models.make_lasso", "Lecture 4"),
-    ("time-ordered train / validation / test split, tuning on validation",
-     "models.tune", "Lecture 4"),
-    ("MSE and R-squared", "evaluation.mse, evaluation.r2_variance", "Lecture 4"),
-    ("standardisation fitted on training rows", "features.fit_standard_scaler", "Lecture 6"),
-    ("random forest", "models.make_random_forest", "Lecture 6"),
-    ("LSTM with dropout, L2 and early stopping (Keras)", "models.make_lstm", "Lectures 7-8"),
-    ("principal component analysis", "features.fit_pca", "Lecture 11"),
-    ("Gaussian mixture by EM, BIC", "features.fit_regimes", "Lecture 12"),
-    ("mean-variance weight in the backtest", "evaluation.mean_variance_weights", "Lecture 13"),
-    ("weekly realised variance from daily returns", "data_loader.weekly_price_vars",
-     "Andersen, Bollerslev, Diebold and Labys (2003)"),
-    ("HAR model (1-, 4- and 12-week volatility)", "features.build_har_inputs", "Corsi (2009)"),
-    ("GARCH(1,1) with Student-t errors", "models.garch_yearly_forecasts", "Bollerslev (1986)"),
-    ("QLIKE loss", "evaluation.qlike", "Patton (2011)"),
-    ("lognormal mean correction", "models.to_variance", "lognormal distribution"),
-    ("Mincer-Zarnowitz regression", "evaluation.mincer_zarnowitz",
-     "Mincer and Zarnowitz (1969)"),
-    ("Diebold-Mariano test", "evaluation.diebold_mariano", "Diebold and Mariano (1995)"),
-    ("Newey-West variance", "evaluation.newey_west_variance", "Newey and West (1987)"),
-    ("volatility targeting", "evaluation.vol_target_weights", "Moreira and Muir (2017)"),
-]
-
-
-def methods_table() -> pd.DataFrame:
-    """The methods with their code and source, after checking that every function exists."""
-    for _, where, _ in METHODS:
-        for reference in where.split(", "):
-            module, name = reference.split(".")
-            if not hasattr(importlib.import_module(f"src.{module}"), name):
-                raise AssertionError(f"{reference} named in METHODS does not exist")
-    return pd.DataFrame(METHODS, columns=["Method", "Code", "Source"])
 
 
 def check_outputs() -> str:

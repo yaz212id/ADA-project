@@ -19,6 +19,7 @@ and a final hold-out period (2025-2026). A backtest then trades on the forecasts
 ```
 ADA-project/
 ├── README.md                this file
+├── Video-youtube-link.md    the link to the video presentation
 ├── requirements.txt         the packages, pinned to the exact versions used
 ├── main.py                  runs the five steps; --step N runs one, --from N the rest
 ├── src/
@@ -40,7 +41,9 @@ ADA-project/
 │   │   └── supporting/      the 6 tables behind them: sample, tuning, drift, regimes
 │   └── figures/             the 6 figures (PNG, 300 dpi)
 └── paper/
-    └── tables/              the 6 LaTeX tables of the paper
+    ├── paper.pdf            the paper
+    ├── main.tex             its LaTeX source, with references.bib
+    └── tables/              the 5 LaTeX tables of the paper
 ```
 
 ## How to run the code
@@ -224,7 +227,6 @@ model labels of the code; the figures and LaTeX tables use the names of `DISPLAY
 | `fig6_backtest.png` | wealth (log scale) of buy and hold and of the volatility-target and mean-variance strategies, and their 26-week volatility against the target. GARCH(1,1) was added to the figure after the results were seen, because it is the selected model |
 | **`paper/tables/`** | **the LaTeX tables of the paper (booktabs)** |
 | `sample_splits.tex` | the four periods |
-| `methods.tex` | each method, the function that implements it and its source |
 | `losses.tex` | forecast losses, the three periods together |
 | `dm_tests.tex` | Diebold-Mariano tests, the three periods together |
 | `robustness.tex` | QLIKE under each robustness check, one column per check |
@@ -279,8 +281,9 @@ exactly these, so the LSTM results can be reproduced.
 
 ## Use of AI tools
 
-Claude (Anthropic), used through Claude Code, helped write the code in `src/`, the notebooks
-and parts of this README.
+I used Claude (Anthropic) for help with the environment, data cleaning, code writing and
+debugging. The choices and direction of the project are my responsibility. The full
+declaration is in the paper's appendix.
 
 ## References
 

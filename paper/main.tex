@@ -1,0 +1,305 @@
+\documentclass[onefignum,onetabnum]{siamart171218}
+
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{etoolbox}
+\usepackage{adjustbox}
+\graphicspath{{figures/}{../results/figures/}}
+
+% The tables are written by the code (python main.py --step 5). Only their width is
+% adjusted here, so that no number is retyped.
+\setlength{\tabcolsep}{4pt}
+\BeforeBeginEnvironment{tabular}{\begin{adjustbox}{max width=\textwidth}}
+\AfterEndEnvironment{tabular}{\end{adjustbox}}
+
+\newcommand{\rv}{\mathrm{RV}}
+\newcommand{\qlike}{\mathrm{QLIKE}}
+
+\headers{Oil-market fundamentals and WTI volatility}{Yazid Abaroudi}
+\title{Do Weekly Oil-Market Fundamentals Help Forecast Crude Oil Volatility?\thanks{Semester project, Advanced Data Analytics, HEC Lausanne, autumn 2026. Code and results: \url{https://github.com/yaz212id/ADA-project}.}}
+\author{Yazid Abaroudi\thanks{HEC Lausanne, University of Lausanne (\email{yazid.abaroudi@unil.ch}).}}
+
+\begin{document}
+\maketitle
+
+% ------------------------------------------------------------------ 1
+\begin{abstract}
+The theory of storage says that low inventories leave less buffer against shocks, so prices should move more. We test whether this helps to forecast. Using weekly data of the U.S. Energy Information Administration (EIA) on stocks, flows and production, we forecast the next week's realised variance of West Texas Intermediate (WTI) crude oil from 2015 to 2026 with a Lasso, a random forest and a long short-term memory (LSTM) network. Each model is estimated with and without the oil data and compared with two benchmarks, HAR and GARCH(1,1). The main comparisons and the selection rule were written down before any test result existed. The oil data do not help: across three evaluation periods and five comparisons per period, they never lower the loss significantly, and in the 2019--2024 test period they raise it in all five. The lowest test loss belongs to GARCH(1,1), 22.6\% below HAR, but this gap is not significant and shrinks to 5.5\% without 2020. In a backtest, volatility targeting reduces risk but does not raise the Sharpe ratio above that of buy and hold in the test period, and the better forecasts do not give better returns. At a weekly horizon, past volatility already carries most of the usable information.
+\end{abstract}
+
+\begin{keywords}
+crude oil, realised volatility, theory of storage, forecasting, random forest, LSTM, GARCH
+\end{keywords}
+
+\begin{AMS}
+62M10, 62P05, 91B84
+\end{AMS}
+
+% ------------------------------------------------------------------ 2
+\section{Introduction}
+Crude oil volatility matters to anyone who holds, hedges or finances oil. A refiner sets its hedge, a trading desk its position limits and a bank its margin according to how much prices may move next week. A better volatility forecast is therefore useful even when the direction of the price cannot be predicted.
+
+Volatility is also easier to forecast than returns, because it is persistent: turbulent weeks tend to follow turbulent weeks. \Cref{fig:vol} shows this for WTI. The same figure shows the difficulty. Volatility jumps, and the largest jumps, in 2008 and 2020, came from events that past volatility did not announce. This raises a natural question: does information about the physical oil market tell us something that past volatility does not?
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\textwidth]{fig1_wti_volatility}
+\caption{Weekly realised volatility of WTI, annualised, on a log scale. The shading marks the training, validation, test and final periods. The dot is the week of the negative price of April 2020.}
+\label{fig:vol}
+\end{figure}
+
+The oil market is a good place to ask it. Every week the EIA publishes how much oil is in storage in the United States, how much is produced, refined, imported and exported, and how much is consumed. Economic theory says which way these numbers should work: when inventories are low, a shock to supply or demand cannot be absorbed by storage, so the price has to adjust.
+
+We make three contributions. First, we compare every machine-learning model with the \emph{same} model without the oil data, so that a difference in loss can be attributed to the data and not to the algorithm. Second, we fixed the main comparisons, the loss function and the model-selection rule in a written plan, committed to the repository on 11 November 2026, before any test result existed; the test period and a final hold-out were then opened once each, in that order. Third, we ask whether a better forecast is worth anything in a trading rule.
+
+The answer is negative on both counts. The oil data never improve a model significantly, and the model with the lowest forecast loss does not give the best trading results. \Cref{sec:question} states the question and reviews the literature, \cref{sec:method} describes the methods and \cref{sec:data} the data. \Cref{sec:implementation} covers the implementation, \cref{sec:results} the results, and \cref{sec:conclusion} concludes.
+
+% ------------------------------------------------------------------ 3
+\section{The research question and the relevant literature}
+\label{sec:question}
+\subsection{Question and hypothesis}
+We ask: \emph{do weekly EIA data on the US oil market forecast next week's WTI volatility better than past volatility alone, and do better forecasts improve a trading strategy?}
+
+Our hypothesis follows from the theory of storage. Inventories below their seasonal norm should predict higher volatility. If so, adding the oil data to a model should lower its out-of-sample loss, and in a regression the coefficient on the inventory deviation should be negative.
+
+\subsection{Inventories and volatility}
+In the theory of storage \cite{working1949}, holding inventory has a value because it protects against shortages, and this value rises when stocks are scarce. For energy, Geman and Ohana \cite{gemanohana2009} find that crude oil inventories and price volatility are negatively correlated, as the theory predicts.
+
+The evidence on the weekly EIA reports is less favourable. Bu \cite{bu2014} finds that unexpected inventory changes move crude oil returns on the day of the release but have no effect on the daily conditional variance, which mainly follows a GARCH(1,1) process. Our question differs in that we forecast a full week ahead, use twelve features and not only crude stocks, and judge them out of sample.
+
+\subsection{Forecasting volatility}
+Two simple models are hard to beat. GARCH \cite{bollerslev1986} lets today's variance depend on yesterday's variance and squared return. The heterogeneous autoregressive (HAR) model of Corsi \cite{corsi2009} regresses realised variance on its own averages over short, medium and long windows.
+
+On the use of such forecasts, Moreira and Muir \cite{moreiramuir2017} show that portfolios which take less risk when volatility is high earn higher Sharpe ratios for many factors. We take both the forecasting and the trading question to a single commodity.
+
+% ------------------------------------------------------------------ 4
+\section{The methodology applied}
+\label{sec:method}
+\subsection{Target}
+Let $r_{t,d}$ be the log return of WTI on trading day $d$ of week $t$, and $n_t$ the number of trading days the week covers. Weekly realised variance on a five-day scale is
+\begin{equation}
+\label{eq:rv}
+\rv_t = \frac{5}{n_t}\sum_{d} r_{t,d}^2 .
+\end{equation}
+The target is $y_t=\ln \rv_{t+1}$, the log variance of the \emph{following} week. Logs make the distribution closer to a normal one and keep forecasts positive. A model that predicts $\hat m_t$ for $y_t$ gives the variance forecast
+\begin{equation}
+\label{eq:lognormal}
+h_t=\exp\!\left(\hat m_t+\tfrac12 s^2\right),
+\end{equation}
+where $s^2$ is the variance of the model's errors in logs. The correction is needed because $\exp(\hat m_t)$ is the median and not the mean of a lognormal variable. We estimate $s^2$ without using the forecast period: from the training residuals for the linear models, the out-of-bag errors for the random forest, and the hold-out errors for the LSTM.
+
+\subsection{Benchmarks}
+\textbf{HAR} is an ordinary least squares regression of $y_t$ on the log of average realised variance over the last 1, 4 and 12 weeks. \textbf{GARCH(1,1)} is estimated on daily returns with a zero mean and Student-$t$ errors; its five daily variance forecasts are summed to a week. It already forecasts a variance, so \cref{eq:lognormal} is not applied to it.
+
+\subsection{Machine-learning models}
+We use three families taught in the course.
+
+The \textbf{Lasso} (Lecture 4) is a linear regression with an $L_1$ penalty that can set the weight of a useless feature to zero. The penalty is chosen among nine values from $10^{-4}$ to $1$.
+
+The \textbf{random forest} (Lecture 6) averages 500 regression trees grown on bootstrap samples. It can capture interactions, for example an inventory effect that appears only when volatility is high. Tree depth, minimum leaf size and the share of features tried at each split are chosen among 36 combinations.
+
+The \textbf{LSTM} (Lectures 7 and 8) reads the last 4 or 12 weeks in order. With only about 550 training weeks a large network would memorise the sample, so ours is small (4 or 8 units), and it learns only what HAR misses: it is trained on the residuals of a HAR regression, and its output is added to the HAR forecast. We use dropout, an $L_2$ penalty and early stopping on the latest fifth of the training weeks, and average five networks that differ only in their random seed.
+
+\subsection{Feature sets}
+Each family is estimated on nested sets of inputs:
+\begin{itemize}
+\item \emph{past volatility}: the three HAR inputs and a flag for weeks in which a WTI futures contract expires, which is known in advance;
+\item \emph{+ oil data}: the same inputs plus the twelve oil features of \cref{sec:data};
+\item \emph{+ oil factors (PCA)}: the same inputs plus the first eight principal components of the oil features, the smallest number that keeps 80\% of their training variance.
+\end{itemize}
+Because the first set is contained in the others, comparing models \emph{within} a family isolates the value of the EIA data. For the LSTM we ran only the PCA version, which has fewer inputs. Two hybrids, a Lasso and a random forest, also receive the GARCH forecast as a feature.
+
+\subsection{Estimation without look-ahead}
+\label{sec:walkforward}
+Models are re-estimated once a year on an expanding window. For year $Y$ the origin is the first Friday of $Y$, and a week is used for training only if its target week has ended by then. The scaling, the clipping limits, the PCA and the volatility regimes are fitted on the training period 2004--2014 only. Hyperparameters are chosen by the lowest loss on the validation period (2015--2018) and then kept.
+
+\subsection{Evaluation}
+True variance is never observed, and realised variance from five returns is a noisy proxy. We therefore use the loss
+\begin{equation}
+\label{eq:qlike}
+\qlike_t=\frac{\rv_{t+1}}{h_t}-\ln\frac{\rv_{t+1}}{h_t}-1,
+\end{equation}
+which ranks forecasts correctly on average even with an unbiased but noisy proxy \cite{patton2011}. It is zero for a perfect match, lower is better, and it punishes under-prediction more than over-prediction.
+
+Two forecasts are compared with the test of Diebold and Mariano \cite{dieboldmariano1995} (DM) on their loss differences, with Newey--West variances and 12 lags. The test is one-sided: a small $p$-value means that the first model is better. Bias is checked with Mincer--Zarnowitz regressions of realised on forecast variance.
+
+\textbf{Selection rule.} The selected model is the one with the lowest QLIKE in the test period; if two models are within 1\%, the simpler one wins. The final period only confirms.
+
+\subsection{Volatility regimes}
+To see when the oil data help, we label each week calm, normal or turbulent with a Gaussian mixture on past-week volatility and return. Among the numbers of regimes whose labels are stable across random seeds, we take the one favoured by the Bayesian information criterion. This gives three. Four regimes had a lower criterion, but only 39\% of the training weeks kept the same label when the seed changed.
+
+\subsection{Trading rules}
+Each Friday we choose a weight in WTI for the next week from the variance forecast $h_t$. Volatility targeting \cite{moreiramuir2017} holds $w_t=\sigma^\ast/\hat\sigma_t$, where $\hat\sigma_t$ is the annualised forecast volatility and $\sigma^\ast$ the volatility of WTI in the training period. The mean-variance rule (Lecture 13) holds $w_t=\bar v/h_t$, where $\bar v$ is the average weekly variance of the training period. Weights are capped at 2. We compare forecasts from HAR, GARCH, the best machine-learning model without and with the full oil data (chosen by test-period QLIKE), and a naive rule that uses last week's variance. Buy and hold, a 52-week momentum rule scaled by volatility, and a rule that leaves the market in turbulent weeks complete the set. Sharpe ratios use a zero risk-free rate, and costs of 0, 5 and 10 basis points per unit of turnover are considered.
+
+% ------------------------------------------------------------------ 5
+\section{The data set: its source, and how it was cleaned}
+\label{sec:data}
+\subsection{Source}
+All data come from the EIA. Eleven weekly series are taken from the history files of the \emph{Weekly Petroleum Status Report}: stocks of crude oil, gasoline and distillate, stocks at Cushing (the delivery point of the WTI futures contract) and in the Strategic Petroleum Reserve, crude production, refinery input and utilisation, crude imports and exports, and products supplied, a measure of demand. Daily WTI and Brent spot prices come from the EIA's programming interface. The weekly series are in the public domain and are included in the repository. The prices belong to a third party, so the code downloads them, and a manifest records the hash of each file.
+
+\subsection{Cleaning and timing}
+\textbf{Negative price.} On 20 April 2020 WTI settled at $-36.98$ dollars, for which a log return does not exist. We keep the week and replace the two undefined returns by a single return from 17 to 21 April, counted as two days in \cref{eq:rv}.
+
+\textbf{Short weeks.} Realised variance is rescaled to five days, and weeks with fewer than three trading days are treated as missing.
+
+\textbf{Publication lag.} This is the most important step. The EIA dates a value by the Friday on which the week ended but publishes it on the following Wednesday, or Thursday after a holiday. Using the value on its own date would let the model see the future. For a forecast made on Friday $t$ we therefore use the EIA week that ended on Friday $t-7$ days, and the code stops if any row breaks this rule.
+
+\subsection{Features}
+Raw stocks trend upwards and follow the seasons, so levels are misleading. We build twelve features of three kinds:
+\begin{itemize}
+\item \emph{surprises}: the weekly change in crude, gasoline and distillate stocks minus its usual change for that time of year, and refinery utilisation minus its usual level;
+\item \emph{scarcity}: the deviation of crude, gasoline and distillate stocks from their seasonal norm, in percent;
+\item \emph{flows}: weekly changes in Cushing stocks and in the strategic reserve, four-week changes in production and net imports, and the yearly change in demand.
+\end{itemize}
+``Usual'' means the average of the same week of the year and its two neighbours over the previous five years, so only past values enter. All continuous features are standardised and clipped at the 1st and 99th percentiles of the training period.
+
+\Cref{fig:inventories} shows crude stocks against this norm. The lower panel is important for what follows. In 2015--2017 a glut left stocks up to about 40\% above their norm, far outside the range seen in training. In the validation period, 69\% of the weeks lie outside the training range, against 16\% in the test period and 7\% in the final period.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.85\textwidth]{fig2_inventories}
+\caption{US commercial crude oil stocks against their five-year seasonal norm (top) and the deviation from it (bottom). The band is the 1st to 99th percentile of the training period.}
+\label{fig:inventories}
+\end{figure}
+
+\subsection{Sample}
+The sample runs from April 2004, when every feature becomes available, to October 2026. It is split by date into four periods (\cref{tab:sample_splits}). The end date was fixed in advance, so that new data do not change the results.
+
+\input{tables/sample_splits}
+
+% ------------------------------------------------------------------ 6
+\section{The implementation}
+\label{sec:implementation}
+The project is written in Python 3.13 with pandas, scikit-learn, statsmodels, arch and TensorFlow. The script \texttt{main.py} runs five steps, each of which can be run alone: download the data, build the panel and the features, estimate the forecasts, evaluate them, and draw the figures and tables. The code is split into five modules in \texttt{src/}; a notebook presents the results and estimates nothing. Every table and figure in this paper is written by this code. The comments in the code name the lecture that a method comes from, and the README lists the papers behind the other methods.
+
+\textbf{Checks.} The code stops with an error if a forecast uses a training week whose target had not ended, if an EIA value is used before its release, or if a trading weight earns the return of its own week and not the next. The loss functions and tests are checked on simulated data for which the answer is known.
+
+\textbf{Reproducibility.} Package versions are pinned and all random seeds are fixed, so a second run gives the same numbers. The full run takes about 43 minutes on a laptop (Apple M1, 8 GB), nearly all of it for the forecasts; a faster mode that reuses the chosen hyperparameters takes about 19 minutes.
+
+\textbf{Order of the work.} Two switches kept the test and final periods closed. The plan was committed on 11 November 2026. After the oil data failed on validation, we wrote an amendment with four further attempts (\cref{sec:tried}) and committed it before opening the test period on 22 December. The results of the test period were committed before the final period was opened.
+
+\textbf{Departures from the plan.} Four points should be known. (i) The plan asks for the raw oil data in every family; for the LSTM only the PCA version was run. (ii) Robustness check 6 was added after the validation results, before the test period was opened. (iii) The GARCH code gives no forecast for 1 January 2021, a market holiday on the first Friday of the year. We noticed this after opening the test period, so we left the code unchanged and dropped that week for every model; the test tables hold 312 weeks. (iv) The GARCH line in \cref{fig:backtest} was added after the results were known, because GARCH is the selected model; its numbers were in the backtest from the start.
+
+% ------------------------------------------------------------------ 7
+\section{Results}
+\label{sec:results}
+\subsection{In sample, the theory finds weak support}
+We first check the economics with a HAR regression to which the expiry flag and the twelve oil features are added, estimated on 2004--2018 with Newey--West errors (\cref{fig:harx}). Past volatility dominates. One standard deviation more volatility over the last month raises next week's log variance by 0.32, and over the last quarter by 0.31, both with $p<0.001$.
+
+The storage hypothesis predicts negative coefficients on the three inventory deviations. Crude ($-0.037$) and gasoline ($-0.032$) have the expected sign; distillate ($+0.064$) does not. None is significant: the smallest of the three $p$-values is 0.12. In fact none of the twelve oil features is significant at 5\%.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.68\textwidth]{fig3_harx}
+\caption{Coefficients of the HAR regression with oil features, 2004--2018, with 95\% Newey--West intervals. All variables except the expiry flag are standardised.}
+\label{fig:harx}
+\end{figure}
+
+\subsection{Out of sample, the oil data do not help}
+\Cref{fig:qlike} shows the loss of every model relative to HAR; \cref{tab:losses,tab:dm_tests} in \cref{app:tables} give the losses and the tests. The question of this paper is answered by comparing each family with and without the oil data.
+
+\textbf{Validation (2015--2018).} The oil data raise the QLIKE of the Lasso by 1.4\% and of the random forest by 4.8\%. With the PCA factors, the LSTM improves by 0.9\%, which is not significant ($p=0.34$).
+
+\textbf{Test (2019--2024).} All five comparisons go against the oil data. They raise the loss of the Lasso by 10.4\% and of the random forest by 9.2\%, and that of the LSTM by 0.6\%.
+
+\textbf{Final (2025--2026).} The random forest with oil data has the lowest loss of all models, 2.8\% below the same forest without them. This is the most favourable result for our hypothesis, but it rests on 95 weeks and is not significant ($p=0.17$; $p=0.06$ against HAR). For the Lasso and the LSTM the oil data change the loss by 0.2\% at most.
+
+In total, the oil data lower the loss in 3 of 15 comparisons and never significantly. The hybrids do not rescue them: the forest with the GARCH forecast as an input is worse than GARCH itself in the validation and test periods.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\textwidth]{fig4_qlike_vs_har}
+\caption{QLIKE of each model divided by that of HAR; left of 1 is better than HAR. The scale differs between panels. A filled marker would show a significant gain over HAR (one-sided DM test, 5\%); there is none.}
+\label{fig:qlike}
+\end{figure}
+
+\subsection{The selected model is GARCH(1,1)}
+GARCH has the lowest test QLIKE, 0.506 against 0.654 for HAR, so our rule selects it. The gap of 22.6\% looks large but is not significant ($p=0.15$), because it comes from a few weeks. It falls to 10.4\% without the week of the negative price and to 5.5\% without 2020. In the final period GARCH is 2.6\% better than HAR and ranks fifth of twelve. We do not switch to the random forest because it did best there: that would be choosing the model on the period meant to confirm it.
+
+Why did the more flexible models lose their validation lead? In spring 2020 volatility went far beyond anything in the training period. A random forest predicts averages of past outcomes and cannot go beyond them. HAR, the Lasso and the LSTM receive clipped inputs, which caps their reaction. GARCH has no such limit and updates with every daily return. A robustness check supports this reading: when the HAR inputs are not clipped, HAR's test loss falls from 0.654 to 0.538 and GARCH leads by only 6.0\%. Part of the success of GARCH is thus due to our own preprocessing.
+
+The Mincer--Zarnowitz regressions tell the same story. On validation no forecast is significantly biased. In the test period, ordinary least squares rejects unbiasedness at 5\% for HAR, both LSTM versions and the random forest without oil data, with slopes above 5: these models forecast far too little variance in the crisis. When the regression gives less weight to high-variance weeks, no model is rejected.
+
+\subsection{Why the oil data fail}
+\textbf{One crisis dominates.} \Cref{fig:cumulative} accumulates the loss difference between each model with and without oil data. For the Lasso and the random forest nearly all of the damage occurs within a few weeks of 2020. Demand collapsed because of the pandemic, and stocks were filling, not short. In our regimes, the oil data raise the loss of the Lasso by 20\% and of the forest by 15\% in the turbulent weeks of the test period, whereas the theory suggests that they should help most when markets are tight.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\textwidth]{fig5_full_minus_base}
+\caption{Cumulative QLIKE of each model with oil data minus the same model with past volatility only. A rising line means that the oil data hurt.}
+\label{fig:cumulative}
+\end{figure}
+
+\textbf{Drift.} Inventories left their training range after 2015 (\cref{fig:inventories}), so clipping hid how large the glut was. This can explain the validation results but not the test results, when most weeks were inside the range.
+
+\textbf{Noise.} If daily returns within a week were independent and normal, even a forecast equal to the true variance would have an expected QLIKE of $\ln(5/2)-\psi(5/2)=0.213$, where $\psi$ is the digamma function. That is 65\% of HAR's loss on validation. Little room is left, and a small gain from the oil data could go unnoticed.
+
+\textbf{Public information.} The EIA report is public and closely followed. By the Friday on which we forecast, its content may already be reflected in the volatility of that week. This would fit the finding of Bu \cite{bu2014}, but we do not test it.
+
+\subsection{What we tried before the test period}
+\label{sec:tried}
+After the validation results we tried four changes, on validation only. The rule was fixed in advance: a new feature set is adopted only if it beats past volatility for both the Lasso and the random forest.
+\begin{itemize}
+\item Scoring each oil feature against its own last three years, to follow the drift: the loss is 2.9\% higher for the Lasso and 3.0\% for the forest.
+\item Keeping only three features (crude deviation, crude surprise, change in Cushing stocks): 0.5\% and 1.3\% higher.
+\item Forecasting four weeks ahead: between 1.7\% and 22.2\% higher.
+\item Averaging HAR, GARCH and the forest without oil data: 2.8\% \emph{lower} than HAR ($p=0.02$).
+\end{itemize}
+No feature set passed. The only gain came from combining forecasts that use no oil data. It was not part of the adoption rule, so we report it as a lead for further work.
+
+\subsection{Robustness}
+\Cref{tab:robustness} repeats the test comparison under other choices: without the crisis weeks, with the EIA data one week later, against another variance proxy (FSS, which also corrects for the autocorrelation of daily returns), for Brent, on a longer sample, and with unclipped HAR inputs. The conclusion holds in 13 of 14 comparisons.
+
+The exception deserves mention. Without 2020, the oil data lower the loss of the Lasso by 1.8\% ($p=0.004$). They do not help the random forest in the same weeks ($p=0.97$). With this many tests one small $p$-value is expected to appear now and then, so we treat this result as a hint and not as evidence.
+
+\input{tables/robustness}
+
+\subsection{Do better forecasts improve trading?}
+\Cref{fig:backtest} shows the wealth of the main strategies; \cref{tab:backtest} in \cref{app:tables} gives the details.
+
+\textbf{Risk falls.} In the test period all ten volatility-based strategies were less volatile than buy and hold. With GARCH, volatility targeting cut annual volatility from 57\% to 38\% and the maximum drawdown from 76\% to 61\%. The effect is weaker in the final period: only six of the ten strategies were less volatile than buy and hold, and with GARCH the volatility target cut volatility from 52\% to 47\%.
+
+\textbf{Returns do not improve.} Buy and hold has the highest Sharpe ratio of the test period (0.39). Volatility targeting reaches 0.27 with GARCH, the model with the \emph{lowest} forecast loss, 0.34 with HAR, and 0.38 with the naive rule based on last week's variance. The same order appears in the final period: 0.57 with GARCH, 0.59 with HAR, 0.72 with the naive rule and 0.63 for buy and hold. Among these rules, costs of 10 basis points hurt the naive one the most, because it trades the most, but they do not restore an advantage for GARCH.
+
+A lower forecast loss is thus no guarantee of a better strategy. QLIKE rewards an accurate level of variance in every week. The return of a volatility-managed position also depends on how volatility and returns move together, and \cref{fig:backtest} suggests that in 2020 the market recovered while forecasts were still high, which kept the position small. With our model forecasts, we therefore do not find in WTI the gain that Moreira and Muir report for other assets. Differences between Sharpe ratios over samples this short are also very uncertain, and we did not test them.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.85\textwidth]{fig6_backtest}
+\caption{Wealth of the trading strategies before costs (top and middle, log scale) and 26-week volatility against the target (bottom), in the test and final periods. The GARCH(1,1) line was added after the results were known, because it is the selected model.}
+\label{fig:backtest}
+\end{figure}
+
+% ------------------------------------------------------------------ 8
+\section{Conclusion}
+\label{sec:conclusion}
+We asked whether weekly data on the US oil market improve forecasts of next week's WTI volatility, and whether better forecasts improve trading. We find no reliable evidence for either.
+
+In sample, crude and gasoline inventories have the sign that the theory of storage predicts, but the effect is small and not significant. Out of sample, adding the oil data never lowers the loss of a model significantly in any of the three periods, and in the test period it raises it in every family. The one significant gain, for the Lasso without 2020, does not extend to the random forest. GARCH(1,1), a model from 1986, has the lowest test loss, mainly because it reacted best to 2020. Most volatility-based strategies reduce risk, but the most accurate forecast does not give the best risk-adjusted return.
+
+This does not show that inventories are irrelevant for volatility. It shows that, one week ahead and with public weekly data, they add nothing we can detect beyond past volatility.
+
+\textbf{Limitations.} The target is measured from five daily returns and is noisy. The test results depend heavily on one crisis. We use the EIA history as published today and not the first releases a trader saw. The backtest trades the spot price and ignores the cost of rolling futures. We run many tests without a formal correction. Finally, the clipping of the inputs, fixed before the test period, penalised HAR and the Lasso in 2020.
+
+\textbf{Further work.} Realised variance from intraday prices would reduce the noise and make smaller gains visible. The implied volatility of oil options would be a harder benchmark. The surprise relative to analysts' expectations may carry more information than the surprise relative to the season. The average of several simple forecasts, the only improvement we found on validation, should be tested on new data.
+
+\bibliographystyle{siamplain}
+\bibliography{references}
+
+% ------------------------------------------------------------------ 9
+\appendix
+\section{Declaration of tools used}
+\label{app:tools}
+\textbf{Generative AI.} Claude (Anthropic) helped with code writing, data cleaning, debugging, ideas for the study design and drafting this paper. All final decisions were taken by the author, who is responsible for the assumptions and conclusions.
+
+\textbf{Course material.} These methods follow the lectures of the course: linear regression and the Lasso (Lecture 4), scaling and the random forest (Lecture 6), the LSTM (Lectures 7 and 8), PCA (Lecture 11), the Gaussian mixture (Lecture 12) and the mean-variance rule (Lecture 13).
+
+\textbf{Software.} Python with numpy, pandas, scipy, scikit-learn, statsmodels, arch, TensorFlow/Keras, matplotlib, requests, xlrd and Jupyter. No code was taken from other repositories or from other students.
+
+\section{Additional tables}
+\label{app:tables}
+\input{tables/losses}
+\input{tables/dm_tests}
+\input{tables/backtest}
+
+\end{document}
