@@ -287,13 +287,21 @@ declaration is in the paper's appendix.
 
 ## References
 
-- Andersen, T. G., Bollerslev, T., Diebold, F. X. & Labys, P. (2003). "Modeling and forecasting realized volatility." *Econometrica* 71(2), 579-625.
+Cited in the paper:
+
 - Bollerslev, T. (1986). "Generalized autoregressive conditional heteroskedasticity." *Journal of Econometrics* 31(3), 307-327.
+- Bu, H. (2014). "Effect of inventory announcements on crude oil price volatility." *Energy Economics* 46, 485-494.
 - Corsi, F. (2009). "A simple approximate long-memory model of realized volatility." *Journal of Financial Econometrics* 7(2), 174-196.
 - Diebold, F. X. & Mariano, R. S. (1995). "Comparing predictive accuracy." *Journal of Business & Economic Statistics* 13(3), 253-263.
+- Geman, H. & Ohana, S. (2009). "Forward curves, scarcity and price volatility in oil and natural gas markets." *Energy Economics* 31(4), 576-585.
+- Moreira, A. & Muir, T. (2017). "Volatility-managed portfolios." *The Journal of Finance* 72(4), 1611-1644.
+- Patton, A. J. (2011). "Volatility forecast comparison using imperfect volatility proxies." *Journal of Econometrics* 160(1), 246-256.
+- Working, H. (1949). "The theory of price of storage." *American Economic Review* 39(6), 1254-1262.
+
+Also used in the code, for the variance measures and the tests:
+
+- Andersen, T. G., Bollerslev, T., Diebold, F. X. & Labys, P. (2003). "Modeling and forecasting realized volatility." *Econometrica* 71(2), 579-625.
 - French, K. R., Schwert, G. W. & Stambaugh, R. F. (1987). "Expected stock returns and volatility." *Journal of Financial Economics* 19(1), 3-29.
 - Mincer, J. & Zarnowitz, V. (1969). "The evaluation of economic forecasts." In: *Economic Forecasts and Expectations*, NBER, 3-46.
-- Moreira, A. & Muir, T. (2017). "Volatility-managed portfolios." *Journal of Finance* 72(4), 1611-1644.
 - Newey, W. K. & West, K. D. (1987). "A simple, positive semi-definite, heteroskedasticity and autocorrelation consistent covariance matrix." *Econometrica* 55(3), 703-708.
-- Patton, A. J. (2011). "Volatility forecast comparison using imperfect volatility proxies." *Journal of Econometrics* 160(1), 246-256.
 - Patton, A. J. & Sheppard, K. (2009). "Evaluating volatility and correlation forecasts." In: *Handbook of Financial Time Series*, 801-838.
